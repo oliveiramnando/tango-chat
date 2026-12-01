@@ -10,19 +10,9 @@
 #include <map>
 #include <optional>
 
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-
 #include <string>
 
 #include <termios.h>
-#include <csignal>
-
-#include <sodium.h>
-
-#include <filesystem>
-#include <cctype>
 
 #include <poll.h>
 
@@ -31,6 +21,7 @@
 #include "util.hpp"
 #include "contacts.hpp"
 #include "chatcore.hpp"
+#include "startup.hpp"
 
 using namespace std;
 
@@ -52,21 +43,6 @@ void redrawPrompt()
 void restoreTerminal()
 {
     tcsetattr(STDIN_FILENO, TCSANOW, &origTerminal);
-}
-
-bool prepareProfileDir(const string& profile, string& dir)
-{
-    dir = "profiles/" + profile;
-
-    error_code ec;
-    filesystem::create_directories(dir, ec);
-    if (ec)
-    {
-        return false;
-    }
-
-    filesystem::permissions(dir, filesystem::perms::owner_all, filesystem::perm_options::replace, ec);
-    return !ec;
 }
 
 void showEvent(const UiEvent& event)
@@ -220,175 +196,11 @@ void runLoop(int sock, ChatCore& core)
 
 int main(int argc, char* argv[])
 {
-    signal(SIGPIPE, SIG_IGN); // ignore SIGPIPE signal to prevent abrupt termination
-
-    if (sodium_init() < 0)
+    ClientSetup setup;
+    if (!startClient(argc, argv, setup))
     {
-        cerr << "Failed to initialize libsodium." << endl;
         return 1;
     }
-
-    string profile = "default";
-    if (argc > 3)
-    {
-        profile = argv[3];
-    }
-
-    if (!isValidName(profile))
-    {
-        cerr << "Invalid profile name. Use 1-32 letters, digits, '-' or '_'." << endl;
-        return 1;
-    }
-
-    string profileDir;
-    if (!prepareProfileDir(profile, profileDir))
-    {
-        cerr << "Failed to create profile folder: profiles/" << profile << endl;
-        return 1;
-    }
-
-    cout << "Profile: " << profile << endl;
-
-    Identity id;
-    if (!loadOrCreateIdentity(profileDir + "/identity.key", id))
-    {
-        cerr << "Failed to load identity." << endl;
-        return 1;
-    }
-
-    cout << "Your fingerprint: " << idFingerPrint(id.pk) << endl;
-
-    // Loading contacts
-    Contacts contacts;
-
-    const string contactsPath = profileDir + '/' + CONTACTS_FILE;
-    vector<string> contactsWarning;
-
-    if (!loadContacts(contactsPath, contacts, contactsWarning))
-    {
-        cerr << "Failed to read contacts file: " << contactsPath << endl;
-        return 1;
-    }
-
-    for (const string& warning : contactsWarning)
-    {
-        cerr << "contacts: " << warning << endl;
-    }
-    cout << "Loaded " << contacts.size() << " contact(s)." << endl;
-
-    // create client socket
-    int clientSocket = socket(AF_INET, SOCK_STREAM, 0);
-    if (clientSocket < 0)
-    {
-		perror("Failed to create client socket");
-		return 1;
-    }
-
-    cout << "Client socket created" << endl;
-
-    const char* serverIp = "127.0.0.1"; // default : this computer
-    int portNum = 8080;                 // default : 8080
-    if (argc > 1)
-    {
-        serverIp = argv[1];
-    }
-
-    if (argc > 2)
-    {
-        try
-        {
-            portNum = stoi(argv[2]);
-        }
-        catch (const exception& e)
-        {
-            cerr << "Invalid port: " << argv[2] << e.what() << endl;
-            return 1;
-        }
-        if (portNum < 1 || portNum > 65535)
-        {
-            cerr << "Port must be between 1 and 65535" << endl;
-            return 1;
-        }
-    }
-
-    // define server address
-    sockaddr_in serverAddr{};
-    serverAddr.sin_family = AF_INET;
-    serverAddr.sin_port = htons(portNum);
-
-    if (inet_pton(AF_INET, serverIp, &serverAddr.sin_addr) <= 0)
-    {
-        cerr << "Invalid server address:" << serverIp << endl;
-        return 1;
-    }
-
-    // connect to server
-    if (connect(clientSocket, (struct sockaddr*)&serverAddr, sizeof(serverAddr)) < 0)
-    {
-		cerr << "Failed to connect to server" << endl;
-		return 1;
-    }
-
-    if (!setNoDelay(clientSocket))
-    {
-        cerr << "Warning: could not set TCP_NODELAY" << endl;
-    }
-
-    cout << "Connected to server" << endl;
-
-    MsgType type;
-    string body;
-
-    if (!receiveFrame(clientSocket, type, body) || type != MsgType::CHALLENGE || body.size() != CHALLENGE_BYTES)
-    {
-        cerr << "Login failed: unexpected reply from server." << endl;
-        return 1;
-    }
-
-    array<unsigned char, CHALLENGE_BYTES> challenge{};
-    memcpy(challenge.data(), body.data(), challenge.size());
-    
-    // sign label and challenge
-    unsigned char signature[crypto_sign_BYTES];
-    if (!signLogin(id, challenge, signature))
-    {
-        cerr << "Login failed: Could not sign challenge." << endl;
-        return 1;
-    }
-
-    vector<unsigned char> auth(id.pk, id.pk + crypto_sign_PUBLICKEYBYTES);
-    auth.insert(auth.end(), signature, signature + crypto_sign_BYTES);
-
-    if (!sendFrame(clientSocket, MsgType::AUTH, auth))
-    {
-        cerr << "Login failed: could not send AUTH." << endl;
-        return 1;
-    }
-
-    // wait for AUTH_OK (or the server's error message)
-    if (!receiveFrame(clientSocket, type, body))
-    {
-        cerr << "Login failed: server closed the connection." << endl;
-        return 1;
-    }
-    if (type == MsgType::ERROR_MSG)
-    {
-        cerr << "Login failed: " << sanitizeForTerminal(body) << endl;
-        return 1;
-    }
-    if (type != MsgType::AUTH_OK)
-    {
-        cerr << "Login failed: unexpected reply from server." << endl;
-        return 1;
-    }
-
-    cout << "Logged in." << endl;
-
-    cout << "Enter your chat name: ";
-    string name;
-    getline(cin, name);
-
-    cout << endl;
 
     cout << "Type /users to see who's online..." << endl;
 
@@ -403,24 +215,20 @@ int main(int argc, char* argv[])
 
     map<PeerId, Session> sessions;
     set<PeerId> userIds;
-    ChatCore core(id, sessions, contacts, userIds, name, contactsPath);
+    ChatCore core(setup.id, sessions, setup.contacts, userIds, setup.chatName, setup.contactsPath);
 
-    runLoop(clientSocket, core);
-
-    sodium_memzero(id.sk, sizeof(id.sk));
+    runLoop(setup.sock, core);    
 
     // restore terminal settings
     restoreTerminal();
     cout << "\nTerminal settings restored" << endl;
-
-    // close client socket
-    if (close(clientSocket) < 0)
+    
+    if (!closeClient(setup))
     {
 		perror("Failed to close client socket");
 		return 1;
     }
 
     cout << "Client socket closed" << endl;
-    
     return 0;
 }
