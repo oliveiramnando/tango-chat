@@ -2,13 +2,14 @@
 #define SCREEN_HPP
 
 #include "chatcore.hpp"
+
 #include <ncurses.h>
 
 struct Screen
 {
     WINDOW* sidebar = nullptr;
     WINDOW* header = nullptr;
-    WINDOW* message = nullptr;
+    WINDOW* messages = nullptr;
     WINDOW* input = nullptr;
 
     int rows = 0;
@@ -31,7 +32,7 @@ enum ColorPair : short
 };
 
 bool startScreen(Screen& screen);
-bool layoutScreen(Screen& screen);
+void layoutScreen(Screen& screen);
 void endScreen(Screen& screen);
 attr_t attrFor(UiEventKind kind);
 

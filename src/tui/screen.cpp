@@ -7,7 +7,7 @@ namespace
 
 void deleteWindows(Screen& screen)
 {
-    for (WINDOW** win : { &screen.sidebar, &screen.header, &screen.message, &screen.input })
+    for (WINDOW** win : { &screen.sidebar, &screen.header, &screen.messages, &screen.input })
     {
         if (*win)
         {
@@ -79,7 +79,7 @@ void layoutScreen(Screen& screen)
 
     screen.sidebar = newwin(bodyRows, SIDEBAR_WIDTH, 0, 0);
     screen.header = newwin(1, rightCols, 0, SIDEBAR_WIDTH);
-    screen.message = newwin(bodyRows - 1, rightCols, 1, SIDEBAR_WIDTH);
+    screen.messages = newwin(bodyRows - 1, rightCols, 1, SIDEBAR_WIDTH);
     screen.input = newwin(1, screen.cols, screen.rows - 1, 0);
 
     keypad(screen.input, TRUE);
