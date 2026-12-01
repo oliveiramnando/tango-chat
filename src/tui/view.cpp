@@ -1,5 +1,103 @@
 #include "view.hpp"
 
+#include <algorithm>
+#include <cwchar>
+#include <vector>
+
+namespace
+{
+
+// how many bytes the UTF-8 character starting with this byte takes
+size_t utf8Length(unsigned char lead)
+{
+    if (lead < 0x80)           { return 1; }   // 0xxxxxxx: plain ASCII
+    if ((lead >> 5) == 0b110)  { return 2; }   // 110xxxxx
+    if ((lead >> 4) == 0b1110) { return 3; }   // 1110xxxx
+    if ((lead >> 3) == 0b11110){ return 4; }   // 11110xxx
+    return 1;                                  // not a lead byte: never happens after sanitizing
+}
+
+// how many columns the character at text[i] (len bytes) takes on screen: 1 for most, 2 for wide ones like emoji and CJK, 0 for combining accents
+int charWidth(const std::string& text, size_t i, size_t len)
+{
+    if (len == 1)
+    {
+        return 1;
+    }
+
+    // decode the code point: the lead byte's payload, then 6 bits per continuation byte
+    char32_t cp = static_cast<unsigned char>(text[i]) & (0xFF >> (len + 1));
+    for (size_t k = 1; k < len; ++k)
+    {
+        cp = (cp << 6) | (static_cast<unsigned char>(text[i + k]) & 0x3F);
+    }
+
+    const int w = wcwidth(static_cast<wchar_t>(cp));
+    return w < 0 ? 1 : w;
+}
+
+// splits text into rows of at most `width` columns, never inside a character; breaks after the last space in the row when there is one, so words stay whole.
+std::vector<std::string> wrap(const std::string& text, int width)
+{
+    std::vector<std::string> rows;
+    std::string row;
+    int cols = 0;
+
+    size_t spaceAt = std::string::npos; // byte position of the last space in `row`
+    int colsBeforeSpace = 0; // columns in `row` before that space
+
+    size_t i = 0;
+    while (i < text.size())
+    {
+        size_t len = utf8Length(static_cast<unsigned char>(text[i]));
+        len = std::min(len, text.size() - i);  // a cut-off character at the very end
+        const int cw = charWidth(text, i, len);
+
+        if (cols + cw > width && !row.empty())
+        {
+            if (spaceAt != std::string::npos && spaceAt > 0)
+            {
+                // move the unfinished word down
+                std::string word = row.substr(spaceAt + 1);
+                row.resize(spaceAt);
+                rows.push_back(row);
+                row = word;
+                cols = cols - colsBeforeSpace - 1;
+            }
+            else
+            {
+                // one word longer than the row: has to be cut
+                rows.push_back(row);
+                row.clear();
+                cols = 0;
+            }
+            spaceAt = std::string::npos;
+        }
+
+        if (text[i] == ' ')
+        {
+            spaceAt = row.size();
+            colsBeforeSpace = cols;
+        }
+        row.append(text, i, len);
+        cols += cw;
+        i += len;
+    }
+    rows.push_back(row); // an empty line is still one row
+    return rows;
+}
+
+// one screen row of a pane line
+struct Row
+{
+    const Line* line;
+    std::string text;
+    bool first;  // the line's first row where name is
+};
+
+}
+
+
 void drawSidebar(WINDOW* win, const ChatCore& core, const UiState& ui)
 {
     int h, w;
@@ -140,9 +238,59 @@ void drawHeader(WINDOW* win, const ChatCore& core, const UiState& ui)
     wattrset(win, A_NORMAL);
 }
 
-void drawMessages(WINDOW* win, [[maybe_unused]] const UiState& ui)
+void drawMessages(WINDOW* win, const UiState& ui)
 {
-    mvwaddstr(win, 0, 0, "messages (part 4)");
+    int h, w;
+    getmaxyx(win, h, w);
+
+    // the newest rows that fit, collected from the bottom up
+    std::vector<Row> rows;
+    const std::vector<Line>& pane = ui.getPane();
+    for (auto it = pane.rbegin(); it != pane.rend() && static_cast<int>(rows.size()) < h; ++it)
+    {
+        std::string full = it->text;
+        if (it->kind == UiEventKind::MESSAGE || it->kind == UiEventKind::SENT)
+        {
+            full = it->who + ": " + it->text;
+        }
+        else if (it->kind == UiEventKind::WARNING)
+        {
+            full = "! " + it->text;
+        }
+
+        const std::vector<std::string> pieces = wrap(full, w);
+        for (size_t k = pieces.size(); k-- > 0 && static_cast<int>(rows.size()) < h; )
+        {
+            rows.push_back({&*it, pieces[k], k == 0});
+        }
+    }
+
+    // draw them top-down: rows[0] is the newest, so it goes lowest; with fewer rows than the window, start at the top.
+    const int used = static_cast<int>(rows.size());
+    for (int r = 0; r < used; ++r)
+    {
+        const Row& row = rows[r];
+        const int y = used - 1 - r;
+
+        const bool chat = row.line->kind == UiEventKind::MESSAGE || row.line->kind == UiEventKind::SENT;
+        const attr_t textAttr = chat ? A_NORMAL : attrFor(row.line->kind);
+
+        if (chat && row.first)
+        {
+            // the name in its colour, then the text plain
+            const size_t nameLen = std::min(row.line->who.size() + 1, row.text.size());   // "name:"
+            wattrset(win, attrFor(row.line->kind));
+            mvwaddnstr(win, y, 0, row.text.c_str(), static_cast<int>(nameLen));
+            wattrset(win, textAttr);
+            waddstr(win, row.text.c_str() + nameLen);
+        }
+        else
+        {
+            wattrset(win, textAttr);
+            mvwaddstr(win, y, 0, row.text.c_str());
+        }
+    }
+    wattrset(win, A_NORMAL);
 }
 
 KeyResult handleKey(int ch, [[maybe_unused]] InputLine& input)
