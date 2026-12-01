@@ -157,7 +157,7 @@ void ChatCore::onMessage(const string& body, Effects& out)
         UiEvent warn{};
         warn.kind = UiEventKind::WARNING;
         warn.text = "Client sender does not have a name.";
-        out.events.push_back(warn);        
+        out.events.push_back(warn);
         return;
     }
        
@@ -488,17 +488,17 @@ void ChatCore::cmdContacts(const std::vector<std::string>& cmdArgs, Effects& out
 {
     if (cmdArgs.size() != 1)
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "Usage: /contacts";
-        out.events.push_back(notice);
+        UiEvent warn{};
+        warn.kind = UiEventKind::WARNING;
+        warn.text = "Usage: /contacts";
+        out.events.push_back(warn);
     }
     else if (contacts.empty())
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "No contacts yet. Type /users, then /add n name.";
-        out.events.push_back(notice);
+        UiEvent info{};
+        info.kind = UiEventKind::INFO;
+        info.text = "No contacts yet. Type /users, then /add n name.";
+        out.events.push_back(info);
     }
     else
     {
@@ -532,17 +532,17 @@ void ChatCore::cmdAdd(const std::vector<std::string>& cmdArgs, Effects& out)
 
     if (cmdArgs.size() != 3)
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "Usage: /add <number from /users> <name>";
-        out.events.push_back(notice);
+        UiEvent warn{};
+        warn.kind = UiEventKind::WARNING;
+        warn.text = "Usage: /add <number from /users> <name>";
+        out.events.push_back(warn);
     }
     else if (!index)
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "No such user. Type /users to see the list.";
-        out.events.push_back(notice);
+        UiEvent warn{};
+        warn.kind = UiEventKind::WARNING;
+        warn.text = "No such user. Type /users to see the list.";
+        out.events.push_back(warn);
     }
     else
     {
@@ -552,29 +552,29 @@ void ChatCore::cmdAdd(const std::vector<std::string>& cmdArgs, Effects& out)
         auto existing = contacts.find(selected);
         if (existing != contacts.end() && existing->second == newName)
         {
-            UiEvent notice{};
-            notice.kind = UiEventKind::NOTICE;
-            notice.text = newName + " is already saved.";
-            out.events.push_back(notice);
+            UiEvent info{};
+            info.kind = UiEventKind::INFO;
+            info.text = newName + " is already saved.";
+            out.events.push_back(info);
         }
         else
         {
             string error;
             if (!addContact(contacts, selected, newName, error))
             {
-                UiEvent notice{};
-                notice.kind = UiEventKind::NOTICE;
-                notice.text = "Could not add contact: " + error;
-                out.events.push_back(notice);
+                UiEvent warn{};
+                warn.kind = UiEventKind::WARNING;
+                warn.text = "Could not add contact: " + error;
+                out.events.push_back(warn);
             }
             else if (!saveContacts(contactsPath, contacts))
             {
                 contacts.erase(selected);          // keep memory in step with the file
 
-                UiEvent notice{};
-                notice.kind = UiEventKind::NOTICE;
-                notice.text = "Could not save the contacts file.";
-                out.events.push_back(notice);
+                UiEvent warn{};
+                warn.kind = UiEventKind::WARNING;
+                warn.text = "Could not save the contacts file.";
+                out.events.push_back(warn);
             }
             else
             {
@@ -601,24 +601,24 @@ void ChatCore::cmdRemove(const std::vector<std::string>& cmdArgs, Effects& out)
 
     if (cmdArgs.size() != 2)
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "Usage: /remove <contact name>";
-        out.events.push_back(notice);
+        UiEvent warn{};
+        warn.kind = UiEventKind::WARNING;
+        warn.text = "Usage: /remove <contact name>";
+        out.events.push_back(warn);
     }
     else if (contacts.empty())
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "No contacts yet. Type /users, then /add n name.";
-        out.events.push_back(notice);
+        UiEvent info{};
+        info.kind = UiEventKind::INFO;
+        info.text = "No contacts yet. Type /users, then /add n name.";
+        out.events.push_back(info);
     }
     else if (!contactId)
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "No such contact. Type /contacts to see the list.";
-        out.events.push_back(notice);
+        UiEvent warn{};
+        warn.kind = UiEventKind::WARNING;
+        warn.text = "No such contact. Type /contacts to see the list.";
+        out.events.push_back(warn);
     }
     else
     {
@@ -628,10 +628,10 @@ void ChatCore::cmdRemove(const std::vector<std::string>& cmdArgs, Effects& out)
         if (!saveContacts(contactsPath, contacts))
         {
             contacts[*contactId] = contactName;         // keep memory in step with the file
-            UiEvent notice{};
-            notice.kind = UiEventKind::NOTICE;
-            notice.text = "Could not save the contacts file.";
-            out.events.push_back(notice);
+            UiEvent warn{};
+            warn.kind = UiEventKind::WARNING;
+            warn.text = "Could not save the contacts file.";
+            out.events.push_back(warn);
         }
         else
         {
@@ -674,24 +674,24 @@ void ChatCore::cmdChat(const std::vector<std::string>& cmdArgs, Effects& out)
 
     if (cmdArgs.size() != 2)
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "Usage: /chat <contact name>";
-        out.events.push_back(notice);
+        UiEvent warn{};
+        warn.kind = UiEventKind::WARNING;
+        warn.text = "Usage: /chat <contact name>";
+        out.events.push_back(warn);
     }
     else if (contacts.empty())
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "No contacts yet. Type /users, then /add n name.";
-        out.events.push_back(notice);
+        UiEvent info{};
+        info.kind = UiEventKind::INFO;
+        info.text = "No contacts yet. Type /users, then /add n name.";
+        out.events.push_back(info);
     }
     else if (!contactId)
     {
-        UiEvent notice{};
-        notice.kind = UiEventKind::NOTICE;
-        notice.text = "No such contact. Type /contacts to see the list.";
-        out.events.push_back(notice);
+        UiEvent warn{};
+        warn.kind = UiEventKind::WARNING;
+        warn.text = "No such contact. Type /contacts to see the list.";
+        out.events.push_back(warn);
     }
     else
     {
@@ -699,10 +699,10 @@ void ChatCore::cmdChat(const std::vector<std::string>& cmdArgs, Effects& out)
         
         if (!userIds.contains(selected))
         {
-            UiEvent notice{};
-            notice.kind = UiEventKind::NOTICE;
-            notice.text = "That user is no longer online.";
-            out.events.push_back(notice);
+            UiEvent info{};
+            info.kind = UiEventKind::INFO;
+            info.text = "That user is no longer online.";
+            out.events.push_back(info);
         }
         else
         {
@@ -734,10 +734,10 @@ void ChatCore::cmdChat(const std::vector<std::string>& cmdArgs, Effects& out)
                 // NONE (or no session yet): start a handshake.
                 // OFFERED: send a fresh offer; safe at any time, a reply to the old one is ignored as stale.
                 const bool retrying = (it != sessions.end() && it->second.state == SessionState::OFFERED);
-                UiEvent notice{};
-                notice.kind = UiEventKind::NOTICE;
-                notice.text = (retrying ? "No reply yet, sending a new offer..." : "Establishing secure connection...");
-                out.events.push_back(notice);
+                UiEvent info{};
+                info.kind = UiEventKind::INFO;
+                info.text = (retrying ? "No reply yet, sending a new offer..." : "Establishing secure connection...");
+                out.events.push_back(info);
 
                 Effects offer = makeOfferTo(selected);
                 out.frames.insert(out.frames.end(), offer.frames.begin(), offer.frames.end());
