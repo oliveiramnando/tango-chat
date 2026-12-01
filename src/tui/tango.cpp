@@ -184,5 +184,56 @@ UiEvent infoLine(const string& text)
 
 }
 
+int main(int argc, char* argv[])
+{
+    ClientSetup setup;
+    if (!startClient(argc, argv, setup))
+    {
+        return 1;
+    }
 
+    map<PeerId, Session> sessions;
+    set<PeerId> userIds;
+    ChatCore core(setup.id, sessions, setup.contacts, userIds, setup.chatName, setup.contactsPath);
+    UiState ui;
+
+    Screen screen;
+    if (!startScreen(screen))
+    {
+        cerr << "Could not start the full-screen interface." << endl;
+        closeClient(setup);
+        return 1;
+    }
+
+    ui.apply(infoLine("Welcome to tango. Type /users to see who's online, /chat name to talk."));
+    ui.apply(infoLine("Your fingerprint: " + idFingerPrint(setup.id.pk)));
+
+    App app{setup.sock, core, ui, screen, {}};
+    const Stop why = runLoop(app);
+
+    endScreen(screen);  // the terminal is back to normal
+
+    switch (why)
+    {
+        case Stop::QUIT:
+            cout << "Bye." << endl;
+            break;
+        case Stop::DISCONNECTED:
+            cerr << "Disconnected from server." << endl;
+            break;
+        case Stop::FATAL:
+            cerr << "The server sent something unexpected. Disconnected." << endl;
+            break;
+        case Stop::POLL_ERROR:
+            cerr << "Poll error: " << strerror(app.pollError) << endl;
+            break;
+    }
+
+    if (!closeClient(setup))
+    {
+        perror("Failed to close client socket");
+        return 1;
+    }
+    return why == Stop::QUIT ? 0 : 1;
+}
 
