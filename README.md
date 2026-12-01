@@ -28,7 +28,7 @@ The server authenticates users and routes frames, but it never holds conversatio
 - **Load generator:** `loadgen` drives the server with hundreds of headless clients doing real logins, handshakes and encrypted messages, and reports correctness (lost, reordered and misdelivered messages), throughput, latency percentiles and fairness. Modes for paced load, many-to-one traffic, constant reconnects and clients that stop reading reproduced several concurrency bugs, which are now fixed. Results are in [`docs/benchmarks.md`](docs/benchmarks.md).
 - **Testable client core:** All of the client's logic (commands, handshakes, sending and receiving messages, presence) lives in a core that does no I/O: it takes received frames and typed lines and returns the frames to send and the events to show. The terminal client is a thin front end around it, so the logic is tested without a network or a terminal, and a new interface can reuse it unchanged.
 - **Tests and CI:** [doctest](https://github.com/doctest/doctest) unit tests for framing, cryptography, the handshake rules, the client core, contacts and input parsing, plus integration tests that start the real server and talk to it over TCP. All tests run with AddressSanitizer and UndefinedBehaviorSanitizer, on Ubuntu and macOS, on every push through GitHub Actions.
-- **Terminal chat interface:** Colored messages, live line editing, a prompt that shows who you are talking to (`you -> bob >`) and is redrawn when messages arrive, and terminal settings restored on every exit path.
+- **Terminal chat interface:** Colored messages, live line editing, a prompt that shows who you are talking to (`you -> bob >`) and is redrawn when messages arrive, and terminal settings restored on every exit path. A single-threaded `poll()` loop waits on the keyboard and the server at once, so there are no locks in the client, and pasted text is handled in batches.
 - **Configurable host, port and profile:** Set from the command line, defaulting to `127.0.0.1:8080` and the `default` profile.
 
 ## Tech Stack
@@ -37,7 +37,7 @@ The server authenticates users and routes frames, but it never holds conversatio
 | --- | --- |
 | Language | C++20 |
 | Transport | POSIX TCP sockets |
-| Concurrency | `std::thread`, `std::mutex`, `std::atomic`, `std::shared_ptr`, `std::latch` |
+| Concurrency | Server: `std::thread`, `std::mutex`, `std::atomic`, `std::shared_ptr`, `std::latch`; client: single-threaded `poll()` event loop |
 | Cryptography | libsodium (Ed25519 `crypto_sign`, X25519 `crypto_kx`, XChaCha20-Poly1305, BLAKE2b via `crypto_generichash`) |
 | Terminal | `termios`, ANSI escape sequences |
 | Testing | doctest, AddressSanitizer, UndefinedBehaviorSanitizer, custom load generator |
@@ -98,7 +98,7 @@ This builds the server, then builds `run_tests` from every `tests/test_*.cpp` fi
 
 - **Unit tests** cover framing, handshake signing and verification, key derivation, encryption, message numbering (replays, gaps, altered counters and IDs), the contacts file, name and command parsing, and cleaning received text for the terminal.
 - **Handshake tests** check every row of the handshake rules, including crossed offers over hundreds of random key pairs, and that a handshake is rejected if any byte is changed or it is passed off as from or for someone else.
-- **Client core tests** feed the core received frames and typed lines and check what it sends and shows: every frame type, every command (with a temporary contacts file), the message size limit, and whole conversations between two cores, typed command by command and relayed through a fake server, including both users starting a chat at the same moment.
+- **Client core tests** feed the core received frames and typed lines and check what it sends and shows: every frame type, every command (with a temporary contacts file), the message size limit, the kind of every message and who each event is about, the contact-list and current-chat queries, and whole conversations between two cores, typed command by command and relayed through a fake server, including both users starting a chat at the same moment.
 - **Integration tests** start `./server` on a free port and connect headless clients to it. They check login, presence, signed offers and replies, private message delivery, rejection of a message delivered twice, rejected logins, offline recipients (`USER_NOT_FOUND`), a user list too long for one frame (300 users), and that malformed frames close only the offending connection while the server keeps running. The server's output during these tests is written to `server_test.log`.
 
 The sanitizers fail the run at the first out-of-bounds memory access or undefined behavior, even if every check would otherwise pass.
@@ -279,8 +279,10 @@ The file is rewritten in full on every `/add` and `/remove`. The client writes `
 The client is split into a **core** and a **front end**, so that the logic can be tested on its own and reused by other interfaces:
 
 - **The core** (`src/core/`, class `ChatCore`) holds the chat state (sessions, contacts, who is online, the selected conversation) and makes every decision, but does no I/O. It has two entry points: `onFrame` for a frame received from the server and `onInput` for a line the user typed. Each returns **effects**: the frames to send, the events to show (a message, a verified connection with its fingerprint, a notice or warning, a command's output, the message you sent, a change of conversation) and whether the connection must close.
+- **Every event says what it is and who it is about.** Its kind tells the front end how to show it: a **warning** when something failed, the input was wrong, or received data is bad or suspicious (a failed decryption, a replayed message, an invalid signature); a **notice** for ordinary network events (someone unknown wants to chat, a user is not online); and **info** for command output. Events about one person carry that person's ID, so a front end can file each one under the right conversation without relying on display names.
+- **Read-only queries for drawing:** `contactList()` returns every contact, sorted by name, with whether they are online and the state of the session with them; `currentChat()` returns the selected conversation. Both are `const` and never change any state, so a front end can redraw a sidebar from them at any time instead of keeping its own copy.
 - **The handshake rules are separate functions:** `checkHandshake` parses a handshake and verifies its signature, and `decideHandshake` picks the action from the session state, following the table above. Neither touches a socket or a session, so each rule is tested directly.
-- **The terminal front end** (`src/terminal/client.cpp`) logs in, reads keys, and applies effects: it sends the frames and draws the events. Its receive thread and input thread both call the core while holding the terminal lock, so the core needs no locks of its own.
+- **The terminal front end** (`src/terminal/client.cpp`) logs in, then runs a single-threaded event loop: `poll()` waits on both the keyboard and the server socket, and whichever is ready is handed to the core. The front end applies the effects (sends the frames and draws the events) and goes back to waiting. With one thread there is nothing to lock, and every way of leaving the loop (quitting, the server closing the connection, a fatal frame) returns to `main`, which wipes the identity key, restores the terminal and closes the socket.
 - **Tests drive the core directly:** two cores can hold a whole conversation through a fake relay in memory, with no server, sockets or terminal involved.
 
 ### Server Design
@@ -379,7 +381,7 @@ tango-chat/
 │   │   └── crypto.hpp      # Identity, Session and session states, payload sizes, cryptography declarations
 │   ├── core/               # The client's logic, with no I/O: frames and typed lines in, frames and UI events out
 │   │   ├── chatcore.cpp    # Commands, handshakes, sending and receiving messages, presence
-│   │   ├── chatcore.hpp    # ChatCore, Effects, OutgoingFrame and UiEvent
+│   │   ├── chatcore.hpp    # ChatCore, Effects, OutgoingFrame, UiEvent and ContactStatus
 │   │   ├── handshake.cpp   # Checking a handshake's signature and deciding how to answer it
 │   │   ├── handshake.hpp
 │   │   ├── contacts.cpp    # Contact rules, hex IDs, loading and safely saving the contacts file
@@ -387,7 +389,7 @@ tango-chat/
 │   │   ├── util.cpp        # Name validation, command parsing, cleaning received text for the terminal
 │   │   └── util.hpp
 │   ├── terminal/
-│   │   └── client.cpp      # Terminal front end: profiles, login, raw-mode input, drawing UI events
+│   │   └── client.cpp      # Terminal front end: profiles, login, poll() event loop, raw-mode input, drawing UI events
 │   ├── server/
 │   │   └── server.cpp      # Login verification, connections, user registry, presence, routing, limits
 │   └── bot/
@@ -455,6 +457,8 @@ Do not rely on this project to protect sensitive information.
 - [ ] Freshness check for offers, so a replayed old offer is rejected
 - [x] Split the client into a core and a front end, with unit tests for the handshake rules
 - [x] Group the sources by layer: common, core, terminal, server and bot
+- [x] Single-threaded `poll()` event loop in the terminal client
+- [x] Events that say what they are and who they are about, and read-only queries for drawing a UI
 - [x] Dedicated `USER_NOT_FOUND` frame type instead of `ERROR_MSG`
 - [x] Message counters and additional data: replayed, reordered and dropped messages are detected
 - [x] Clean received text before printing it, so messages can't inject terminal control sequences
