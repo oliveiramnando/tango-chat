@@ -1,0 +1,188 @@
+#include <cerrno>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <set>
+#include <string>
+
+#include <poll.h>
+#include <unistd.h>
+
+#include "net.hpp"
+#include "chatcore.hpp"
+#include "startup.hpp"
+#include "uistate.hpp"
+#include "screen.hpp"
+#include "view.hpp"
+
+using namespace std;
+
+
+namespace
+{
+
+enum class Stop
+{
+    QUIT,
+    DISCONNECTED,
+    FATAL,
+    POLL_ERROR,
+};
+
+struct App
+{
+    int sock;
+    ChatCore& core;
+    UiState& ui;
+    Screen& screen;
+    InputLine input;
+    int pollError = 0;   // errno from a failed poll(), kept for the exit message
+};
+
+bool applyEffects(App& app, const Effects& e)
+{
+    for (const OutgoingFrame& frame : e.frames)
+    {
+        sendFrame(app.sock, frame.type, frame.body);  // a failed send shows up as a closed socket in poll()
+    }
+    for (const UiEvent& event : e.events)
+    {
+        app.ui.apply(event);
+    }
+    return !e.fatal;
+}
+
+void redraw(App& app)
+{
+    Screen& s = app.screen;
+    if (s.tooSmall)
+    {
+        return;
+    }
+
+    werase(s.sidebar);
+    werase(s.header);
+    werase(s.messages);
+    werase(s.input);
+
+    drawSidebar(s.sidebar, app.core, app.ui);
+    drawHeader(s.header, app.core, app.ui);
+    drawMessages(s.messages, app.ui);
+    drawInput(s.input, app.input, app.core);
+
+    wnoutrefresh(s.sidebar);
+    wnoutrefresh(s.header);
+    wnoutrefresh(s.messages);
+    wnoutrefresh(s.input);
+    doupdate();
+}
+
+bool handleServer(App& app, Stop& why)
+{
+    MsgType type{};
+    string body;
+    if (!receiveFrame(app.sock, type, body))
+    {
+        why = Stop::DISCONNECTED;
+        return false;
+    }
+    if (!applyEffects(app, app.core.onFrame(type, body)))
+    {
+        why = Stop::FATAL;
+        return false;
+    }
+    return true;
+}
+
+bool handleKeys(App& app, Stop& why)
+{
+    int ch;
+    while ((ch = wgetch(app.screen.input)) != ERR)
+    {
+        if (ch == KEY_RESIZE)
+        {
+            layoutScreen(app.screen);
+            continue;
+        }
+
+        switch (handleKey(ch, app.input))
+        {
+            case KeyResult::NONE:
+                break;
+            case KeyResult::QUIT:
+                why = Stop::QUIT;
+                return false;
+            case KeyResult::SUBMIT:
+            {
+                const string line = app.input.text;
+                app.input.text.clear();
+                if (line == "q()")
+                {
+                    why = Stop::QUIT;
+                    return false;
+                }
+                applyEffects(app, app.core.onInput(line));
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+Stop runLoop(App& app)
+{
+    redraw(app);
+
+    pollfd fds[2] = {
+        {STDIN_FILENO, POLLIN, 0},
+        {app.sock, POLLIN, 0},
+    };
+
+    Stop why = Stop::QUIT;
+    while (true)
+    {
+        if (poll(fds, 2, -1) < 0)
+        {
+            if (errno == EINTR)
+            {
+                if (!handleKeys(app, why))
+                {
+                    return why;
+                }
+                redraw(app);
+                continue;
+            }
+            app.pollError = errno;
+            return Stop::POLL_ERROR;
+        }
+
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR))
+        {
+            if (!handleServer(app, why))
+            {
+                return why;
+            }
+        }
+        if (fds[0].revents & (POLLIN | POLLHUP))
+        {
+            if (!handleKeys(app, why))
+            {
+                return why;
+            }
+        }
+        redraw(app);
+    }
+}
+
+UiEvent infoLine(const string& text)
+{
+    UiEvent e{};
+    e.kind = UiEventKind::INFO;
+    e.text = text;
+    return e;
+}
+
+}
+
+
+
