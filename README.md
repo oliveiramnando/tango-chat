@@ -1,7 +1,7 @@
 # Tango
 ![CI](https://github.com/oliveiramnando/tango-chat/actions/workflows/ci.yml/badge.svg)
 
-A terminal-based, end-to-end encrypted TCP chat application written in **C++20**. Clients log in to a multithreaded relay server with a long-term **Ed25519** identity key, save the people they trust as contacts, and open private one-to-one conversations with them. Each conversation uses its own ephemeral **X25519** key exchange, signed with both users' identity keys, and **XChaCha20-Poly1305** authenticated encryption via [libsodium](https://doc.libsodium.org/).
+A terminal-based, end-to-end encrypted TCP chat application written in **C++20**, with a full-screen interface (`tango`) and a simple line-based client. Clients log in to a multithreaded relay server with a long-term **Ed25519** identity key, save the people they trust as contacts, and open private one-to-one conversations with them. Each conversation uses its own ephemeral **X25519** key exchange, signed with both users' identity keys, and **XChaCha20-Poly1305** authenticated encryption via [libsodium](https://doc.libsodium.org/).
 
 The server authenticates users and routes frames, but it never holds conversation keys and cannot read chat content. Because every handshake is signed and conversations are only possible with saved contacts, the server also cannot swap in its own keys or pass off another identity as one of your contacts.
 
@@ -26,9 +26,11 @@ The server authenticates users and routes frames, but it never holds conversatio
 - **Robust multithreaded server:** One thread per client, with a send lock per connection so frames never interleave, connections shared through `shared_ptr` and closed only when no thread can still use them, no network sends while the user registry is locked, send and login timeouts, and a connection cap. A client that stops reading is dropped instead of stalling everyone else.
 - **Input validation:** Frame lengths, message types, IDs, public-key sizes, signatures, ciphertext sizes, profile and contact names, command arguments and contacts-file lines are checked before use. Malformed or unauthenticated data is rejected without crashing.
 - **Load generator:** `loadgen` drives the server with hundreds of headless clients doing real logins, handshakes and encrypted messages, and reports correctness (lost, reordered and misdelivered messages), throughput, latency percentiles and fairness. Modes for paced load, many-to-one traffic, constant reconnects and clients that stop reading reproduced several concurrency bugs, which are now fixed. Results are in [`docs/benchmarks.md`](docs/benchmarks.md).
-- **Testable client core:** All of the client's logic (commands, handshakes, sending and receiving messages, presence) lives in a core that does no I/O: it takes received frames and typed lines and returns the frames to send and the events to show. The terminal client is a thin front end around it, so the logic is tested without a network or a terminal, and a new interface can reuse it unchanged.
-- **Tests and CI:** [doctest](https://github.com/doctest/doctest) unit tests for framing, cryptography, the handshake rules, the client core, contacts and input parsing, plus integration tests that start the real server and talk to it over TCP. All tests run with AddressSanitizer and UndefinedBehaviorSanitizer, on Ubuntu and macOS, on every push through GitHub Actions.
-- **Terminal chat interface:** Colored messages, live line editing, a prompt that shows who you are talking to (`you -> bob >`) and is redrawn when messages arrive, and terminal settings restored on every exit path. A single-threaded `poll()` loop waits on the keyboard and the server at once, so there are no locks in the client, and pasted text is handled in batches.
+- **Testable client core:** All of the client's logic (commands, handshakes, sending and receiving messages, presence) lives in a core that does no I/O: it takes received frames and typed lines and returns the frames to send and the events to show. Both clients are thin front ends around it, so the logic is tested without a network or a terminal; the full-screen interface was added without changing it.
+- **Tests and CI:** [doctest](https://github.com/doctest/doctest) unit tests for framing, cryptography, the handshake rules, the client core, the full-screen interface's state, contacts and input parsing, plus integration tests that start the real server and talk to it over TCP. All tests run with AddressSanitizer and UndefinedBehaviorSanitizer, on Ubuntu and macOS, on every push through GitHub Actions.
+- **Full-screen interface:** `tango` shows your contacts in a sidebar (online, secured, connecting and unread at a glance), one conversation pane per contact, a header with the session fingerprint, and an input line with cursor editing. Messages from other contacts wait in their own pane instead of interrupting the one you are reading, while security warnings always appear where you are looking. Text is word-wrapped by display width, so accented characters and emoji are never split, and the layout follows terminal resizes.
+- **Line-based client:** `client` prints the same conversation as plain coloured lines, with live line editing and a prompt that shows who you are talking to (`you -> bob >`). It is handy over slow connections and for scripting.
+- **Single-threaded clients:** Both clients run one `poll()` loop that waits on the keyboard and the server at once, so there are no locks in the client, pasted text is handled in batches, and terminal settings are restored on every exit path.
 - **Configurable host, port and profile:** Set from the command line, defaulting to `127.0.0.1:8080` and the `default` profile.
 
 ## Tech Stack
@@ -39,7 +41,7 @@ The server authenticates users and routes frames, but it never holds conversatio
 | Transport | POSIX TCP sockets |
 | Concurrency | Server: `std::thread`, `std::mutex`, `std::atomic`, `std::shared_ptr`, `std::latch`; client: single-threaded `poll()` event loop |
 | Cryptography | libsodium (Ed25519 `crypto_sign`, X25519 `crypto_kx`, XChaCha20-Poly1305, BLAKE2b via `crypto_generichash`) |
-| Terminal | `termios`, ANSI escape sequences |
+| Terminal | ncurses (wide-character build, for UTF-8) for `tango`; `termios` and ANSI escape sequences for `client` |
 | Testing | doctest, AddressSanitizer, UndefinedBehaviorSanitizer, custom load generator |
 | CI | GitHub Actions (Ubuntu with `g++`, macOS with `clang`) |
 | Build | GNU Make, `g++` |
@@ -51,12 +53,13 @@ The server authenticates users and routes frames, but it never holds conversatio
 - **Linux or macOS** (uses POSIX sockets and terminal APIs; on Windows, use WSL)
 - A C++20-compatible `g++` and `make`
 - **libsodium** and its development headers
+- **ncurses** development headers, for the full-screen client
 
 On Ubuntu/Debian:
 
 ```bash
 sudo apt update
-sudo apt install build-essential libsodium-dev
+sudo apt install build-essential libsodium-dev libncurses-dev
 ```
 
 On macOS with Homebrew:
@@ -64,6 +67,8 @@ On macOS with Homebrew:
 ```bash
 brew install libsodium
 ```
+
+macOS already includes ncurses with UTF-8 support.
 
 ### Build
 
@@ -73,7 +78,7 @@ cd tango-chat
 make
 ```
 
-This produces two executables: `server` and `client`. Both link against libsodium: the client for all of its cryptography, and the server only to verify login signatures. The load generator is built separately with `make loadgen` (see [Load Testing](#load-testing)).
+This produces three executables: `server`, `tango` (the full-screen client) and `client` (the line-based client). All link against libsodium: the clients for all of their cryptography, and the server only to verify login signatures. `tango` also links ncurses (`ncursesw` on Linux, the system `ncurses` on macOS). The load generator is built separately with `make loadgen` (see [Load Testing](#load-testing)).
 
 If the compiler or linker cannot find a Homebrew-installed libsodium on macOS:
 
@@ -98,6 +103,7 @@ This builds the server, then builds `run_tests` from every `tests/test_*.cpp` fi
 
 - **Unit tests** cover framing, handshake signing and verification, key derivation, encryption, message numbering (replays, gaps, altered counters and IDs), the contacts file, name and command parsing, and cleaning received text for the terminal.
 - **Handshake tests** check every row of the handshake rules, including crossed offers over hundreds of random key pairs, and that a handshake is rejected if any byte is changed or it is passed off as from or for someone else.
+- **Interface state tests** feed the full-screen client's state model the core's events and check what each pane shows: messages filed under the right person and marked unread, warnings shown wherever you are and also kept in that person's pane, command output where it was typed, switching conversations, and the per-pane line limit. The state model has no drawing code, so it is tested without a terminal.
 - **Client core tests** feed the core received frames and typed lines and check what it sends and shows: every frame type, every command (with a temporary contacts file), the message size limit, the kind of every message and who each event is about, the contact-list and current-chat queries, and whole conversations between two cores, typed command by command and relayed through a fake server, including both users starting a chat at the same moment.
 - **Integration tests** start `./server` on a free port and connect headless clients to it. They check login, presence, signed offers and replies, private message delivery, rejection of a message delivered twice, rejected logins, offline recipients (`USER_NOT_FOUND`), a user list too long for one frame (300 users), and that malformed frames close only the offending connection while the server keeps running. The server's output during these tests is written to `server_test.log`.
 
@@ -107,31 +113,32 @@ The sanitizers fail the run at the first out-of-bounds memory access or undefine
 
 ```text
 ./server [port]
+./tango  [server-ip] [port] [profile]
 ./client [server-ip] [port] [profile]
 ```
 
 | Program | Argument | Default |
 | --- | --- | --- |
 | `server` | `port` | `8080` |
-| `client` | `server-ip` | `127.0.0.1` |
-| `client` | `port` | `8080` |
-| `client` | `profile` | `default` |
+| `tango`, `client` | `server-ip` | `127.0.0.1` |
+| `tango`, `client` | `port` | `8080` |
+| `tango`, `client` | `profile` | `default` |
 
-A profile name may contain 1–32 letters, digits, `-` or `_`. Each profile keeps its own identity and contacts in `profiles/<name>/`, so several users can run from the same folder.
+A profile name may contain 1–32 letters, digits, `-` or `_`. Each profile keeps its own identity and contacts in `profiles/<name>/`, so several users can run from the same folder. Both clients use the same profiles, so you can switch between them freely.
 
 **On one computer**, start the server, then a client with a different profile in each of two other terminals:
 
 ```bash
 ./server
-./client 127.0.0.1 8080 alice
-./client 127.0.0.1 8080 bob
+./tango 127.0.0.1 8080 alice
+./tango 127.0.0.1 8080 bob
 ```
 
 **Across computers**, pass the server machine's address:
 
 ```bash
 ./server 9000                        # on the server machine
-./client 192.168.1.20 9000 alice     # on each client machine
+./tango 192.168.1.20 9000 alice      # on each client machine
 ```
 
 Then, the first time you talk to someone:
@@ -141,8 +148,8 @@ Then, the first time you talk to someone:
 3. Type **`/users`** to see a numbered list of who is online, with their fingerprints.
 4. **Compare fingerprints** with the person you want to talk to, in person, by phone or through another trusted channel: their entry in your `/users` list must match the **`Your fingerprint:`** line on their screen.
 5. Save them with **`/add n name`**, where `n` is their number in the list. They do the same for you.
-6. Type **`/chat name`** to start the conversation. The prompt changes to `you -> name >`. The signed key exchange runs automatically; wait for **`Verified secure connection with name`**.
-7. Type a message and press Enter to send it to the selected contact. Messages from your other contacts appear as they arrive, labeled with the names you saved.
+6. Type **`/chat name`** to start the conversation. The prompt changes to `you -> name >`. The signed key exchange runs automatically; wait for **`Verified secure connection`** (in `tango`, the header then shows **secure** and the session fingerprint).
+7. Type a message and press Enter to send it to the selected contact. In `tango`, messages from your other contacts wait in their own panes and are marked **new** in the sidebar; switch with `/chat name`. In `client`, they appear as they arrive, labeled with the names you saved.
 
 From then on, just use `/chat name`. Your contacts are remembered between runs.
 
@@ -156,6 +163,17 @@ If someone who has not added you tries to talk to you, you see a notice with the
 | `/chat name` | Start or switch to a conversation with a saved contact |
 | `/remove name` | Delete a contact and end any conversation with them |
 | `q()` or **Ctrl+C** | Leave the chat |
+
+Editing keys in `tango`:
+
+| Key | Action |
+| --- | --- |
+| **←** / **→** | Move the cursor |
+| **Home** / **End**, or **Ctrl+A** / **Ctrl+E** | Jump to the start or end of the line |
+| **Backspace** / **Delete** | Delete before or under the cursor |
+| **Ctrl+U** | Clear the line |
+
+The sidebar marks each contact: `*` online, cyan when the conversation is secured, `...` while connecting, bold with `new` for unread messages, and highlighted for the conversation on screen. With no conversation selected, the main pane shows the console, where command output appears.
 
 > Keep the `profiles/` folder private and out of version control. Anyone with a profile's `identity.key` can log in as that user. Deleting a profile's folder creates a new identity the next time it is used, and your contacts will need to add you again.
 
@@ -282,7 +300,12 @@ The client is split into a **core** and a **front end**, so that the logic can b
 - **Every event says what it is and who it is about.** Its kind tells the front end how to show it: a **warning** when something failed, the input was wrong, or received data is bad or suspicious (a failed decryption, a replayed message, an invalid signature); a **notice** for ordinary network events (someone unknown wants to chat, a user is not online); and **info** for command output. Events about one person carry that person's ID, so a front end can file each one under the right conversation without relying on display names.
 - **Read-only queries for drawing:** `contactList()` returns every contact, sorted by name, with whether they are online and the state of the session with them; `currentChat()` returns the selected conversation. Both are `const` and never change any state, so a front end can redraw a sidebar from them at any time instead of keeping its own copy.
 - **The handshake rules are separate functions:** `checkHandshake` parses a handshake and verifies its signature, and `decideHandshake` picks the action from the session state, following the table above. Neither touches a socket or a session, so each rule is tested directly.
-- **The terminal front end** (`src/terminal/client.cpp`) logs in, then runs a single-threaded event loop: `poll()` waits on both the keyboard and the server socket, and whichever is ready is handed to the core. The front end applies the effects (sends the frames and draws the events) and goes back to waiting. With one thread there is nothing to lock, and every way of leaving the loop (quitting, the server closing the connection, a fatal frame) returns to `main`, which wipes the identity key, restores the terminal and closes the socket.
+- **Shared startup** (`src/frontend/`): both clients call `startClient()`, which reads the command line, loads the profile, identity and contacts, connects, logs in and asks for a chat name, and `closeClient()`, which wipes the identity key and closes the socket. Every failure after the key is loaded goes through `closeClient()`, so the key is wiped on every exit path.
+- **The line-based front end** (`src/terminal/client.cpp`) runs a single-threaded event loop: `poll()` waits on both the keyboard and the server socket, and whichever is ready is handed to the core. The front end applies the effects (sends the frames and draws the events) and goes back to waiting. With one thread there is nothing to lock, and every way of leaving the loop (quitting, the server closing the connection, a fatal frame) returns to `main`, which wipes the identity key, restores the terminal and closes the socket.
+- **The full-screen front end** (`src/tui/`) uses the same kind of loop, but keeps the screen as a picture of the state instead of printing as things happen:
+  - **`UiState`** turns the core's events into what each pane shows: one history per person plus a console, which pane is on screen, unread marks and session fingerprints. Conversation lines go to that person's pane; warnings and notices always go to the pane on screen too, so a security warning is never hidden in a pane you are not reading. It has no drawing code, so it is unit-tested.
+  - **Drawing** (`view.cpp`) reads `UiState` and the core's queries and redraws every window from scratch after each batch of keys or frames, sending the whole screen to the terminal in one update, so it never shows a half-drawn frame.
+  - **ncurses** (`screen.cpp`) owns the terminal: the windows, colours, key decoding and the layout, which is rebuilt when the terminal is resized.
 - **Tests drive the core directly:** two cores can hold a whole conversation through a fake relay in memory, with no server, sockets or terminal involved.
 
 ### Server Design
@@ -388,8 +411,19 @@ tango-chat/
 │   │   ├── contacts.hpp
 │   │   ├── util.cpp        # Name validation, command parsing, cleaning received text for the terminal
 │   │   └── util.hpp
+│   ├── frontend/           # Shared by both clients
+│   │   ├── startup.cpp     # Command line, profile, identity, contacts, connecting, login; wiping the key on exit
+│   │   └── startup.hpp
+│   ├── tui/                # The full-screen client, tango
+│   │   ├── tango.cpp       # main and the poll() event loop
+│   │   ├── uistate.cpp     # What each pane shows, built from the core's events (no drawing, unit-tested)
+│   │   ├── uistate.hpp
+│   │   ├── screen.cpp      # ncurses setup, colours, window layout, resizing
+│   │   ├── screen.hpp
+│   │   ├── view.cpp        # Drawing the sidebar, header, messages and input line; editing keys
+│   │   └── view.hpp
 │   ├── terminal/
-│   │   └── client.cpp      # Terminal front end: profiles, login, poll() event loop, raw-mode input, drawing UI events
+│   │   └── client.cpp      # Line-based client: poll() event loop, raw-mode input, printing UI events
 │   ├── server/
 │   │   └── server.cpp      # Login verification, connections, user registry, presence, routing, limits
 │   └── bot/
@@ -402,6 +436,7 @@ tango-chat/
 │   ├── test_crypto.cpp     # Offer and reply signing, key derivation, encryption, message numbering
 │   ├── test_handshake.cpp  # Handshake checks and decisions, including crossed offers
 │   ├── test_chatcore.cpp   # The client core: every frame type, every command, whole conversations
+│   ├── test_uistate.cpp    # The full-screen client's state: panes, unread marks, warnings, switching
 │   ├── test_contacts.cpp   # Hex IDs, contact rules, saving and loading the contacts file
 │   ├── test_util.cpp       # Name validation, command parsing, terminal sanitizing
 │   └── test_integration.cpp  # Real server over TCP: login, offers and replies, routing, long user lists, malformed frames
@@ -411,7 +446,7 @@ tango-chat/
 │   └── benchmarks.md       # Load test results, bugs found and before/after numbers
 ├── experiments/
 │   └── terminal_test.cpp   # Early terminal input experiments (not built)
-├── Makefile                # Build, test, loadgen and clean targets
+├── Makefile                # server, tango, client, test, loadgen and clean targets
 ├── .gitignore
 ├── LICENSE                 # MIT license
 └── README.md
@@ -462,7 +497,8 @@ Do not rely on this project to protect sensitive information.
 - [x] Dedicated `USER_NOT_FOUND` frame type instead of `ERROR_MSG`
 - [x] Message counters and additional data: replayed, reordered and dropped messages are detected
 - [x] Clean received text before printing it, so messages can't inject terminal control sequences
-- [ ] Full-screen terminal UI
+- [x] Full-screen terminal UI (`tango`): contacts sidebar, a pane per conversation, unread marks, cursor editing, resizing
+- [ ] Scrolling back through a conversation, and typing non-ASCII characters in `tango`
 - [ ] `make install`, standard config and data paths, releases and a Homebrew tap
 - [ ] Group chat
 - [ ] Per-connection outgoing queues or a `poll()`-based server, so one slow client never delays a broadcast
