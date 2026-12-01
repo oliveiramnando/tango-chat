@@ -183,6 +183,7 @@ void drawHeader(WINDOW* win, const ChatCore& core, const UiState& ui)
     // what to show on the left (who) and on the right (the connection)
     std::string title;
     std::string status;
+    std::string shortStatus;
     attr_t statusAttr = A_NORMAL;
 
     const std::optional<PeerId> shown = ui.shownPeer();
@@ -229,7 +230,12 @@ void drawHeader(WINDOW* win, const ChatCore& core, const UiState& ui)
     mvwaddnstr(win, 0, 0, title.c_str(), w);
 
     // status on the right only if it fits beside the title
-    const int col = w - static_cast<int>(status.size());
+    int col = w - static_cast<int>(status.size());
+    if (col <= static_cast<int>(title.size()) + 1 && !shortStatus.empty())
+    {
+        status = shortStatus;
+        col = w - static_cast<int>(status.size());
+    }
     if (col > static_cast<int>(title.size()) + 1)
     {
         wattrset(win, A_REVERSE | statusAttr);
@@ -293,16 +299,128 @@ void drawMessages(WINDOW* win, const UiState& ui)
     wattrset(win, A_NORMAL);
 }
 
-KeyResult handleKey(int ch, [[maybe_unused]] InputLine& input)
+KeyResult handleKey(int ch, InputLine& input)
 {
-    if (ch == 3)
+    std::string& text = input.text;
+    size_t& cursor = input.cursor;
+
+    switch (ch)
     {
-        return KeyResult::QUIT;
+        case 3: // Ctrl+C
+            return KeyResult::QUIT;
+
+        case '\n':
+        case '\r':
+        case KEY_ENTER:
+            return KeyResult::SUBMIT;
+
+        case KEY_BACKSPACE: // terminals send one of these three for Backspace
+        case 127:
+        case '\b':
+            if (cursor > 0)
+            {
+                text.erase(cursor - 1, 1);
+                --cursor;
+            }
+            return KeyResult::NONE;
+
+        case KEY_DC: // Delete: the character under the cursor
+            if (cursor < text.size())
+            {
+                text.erase(cursor, 1);
+            }
+            return KeyResult::NONE;
+
+        case KEY_LEFT:
+            if (cursor > 0)
+            {
+                --cursor;
+            }
+            return KeyResult::NONE;
+
+        case KEY_RIGHT:
+            if (cursor < text.size())
+            {
+                ++cursor;
+            }
+            return KeyResult::NONE;
+
+        case KEY_HOME:
+        case 1: // Ctrl+A
+            cursor = 0;
+            return KeyResult::NONE;
+
+        case KEY_END:
+        case 5:   // Ctrl+E
+            cursor = text.size();
+            return KeyResult::NONE;
+
+        case 21: // Ctrl+U: clear the line
+            text.clear();
+            cursor = 0;
+            return KeyResult::NONE;
+
+        default:
+            break;
+    }
+
+    // printable ASCII goes in at the cursor
+    if (ch >= 32 && ch <= 126)
+    {
+        text.insert(cursor, 1, static_cast<char>(ch));
+        ++cursor;
     }
     return KeyResult::NONE;
 }
 
-void drawInput(WINDOW* win, [[maybe_unused]] const InputLine& input, [[maybe_unused]] const ChatCore& core)
+void drawInput(WINDOW* win, const InputLine& input, const ChatCore& core)
 {
-    mvwaddstr(win, 0, 0, "input (part 5), Ctrl+C quits");
+    const int w = getmaxx(win);
+
+    // the prompt: "you > " or "you -> bob > "
+    std::string target;
+    const std::optional<PeerId> current = core.currentChat();
+    if (current)
+    {
+        target = idFingerPrint(current->data());
+        for (const ContactStatus& c : core.contactList())
+        {
+            if (c.id == *current)
+            {
+                target = c.name;
+                break;
+            }
+        }
+    }
+
+    wattrset(win, COLOR_PAIR(PAIR_YOU) | A_BOLD);
+    mvwaddstr(win, 0, 0, "you");
+    wattrset(win, A_NORMAL);
+    if (!target.empty())
+    {
+        waddstr(win, " -> ");
+        wattrset(win, COLOR_PAIR(PAIR_THEM) | A_BOLD);
+        waddnstr(win, target.c_str(), w / 3);       // a long name can't push the text off screen
+        wattrset(win, A_NORMAL);
+    }
+    waddstr(win, " > ");
+
+    // the text, scrolled sideways so the cursor is always visible
+    const int promptCols = getcurx(win);
+    const int room = w - promptCols - 1; // keep the last column for the cursor
+    if (room <= 0)
+    {
+        return;
+    }
+
+    size_t start = 0;
+    if (input.cursor > static_cast<size_t>(room))
+    {
+        start = input.cursor - room;
+    }
+    const std::string visible = input.text.substr(start, room);
+    waddstr(win, visible.c_str());
+
+    // leave the terminal's cursor where the next character goes
+    wmove(win, 0, promptCols + static_cast<int>(input.cursor - start));
 }
