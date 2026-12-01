@@ -1,9 +1,8 @@
 CXX      = g++
 CXXFLAGS = -std=c++20 -Wall -Wextra -g
-
 # Where the project's headers are. Kept out of CXXFLAGS, so overriding
 # CXXFLAGS (as CI does, to add -Werror) can't drop them.
-INCLUDES = -Isrc/common -Isrc/core -Isrc/bot
+INCLUDES = -Isrc/common -Isrc/core -Isrc/bot -Isrc/tui
 LDLIBS   = -lsodium
 
 # Code shared by the client, the server and the tests
@@ -13,6 +12,10 @@ COMMON_HDRS = src/common/net.hpp src/common/crypto.hpp
 # The headless bot client, used by the tests and the load generator
 BOT_SRCS = src/bot/botclient.cpp
 BOT_HDRS = src/bot/botclient.hpp
+
+# The full-screen front end's state: what each pane shows (no drawing, so it is unit-tested)
+TUI_SRCS = src/tui/uistate.cpp
+TUI_HDRS = src/tui/uistate.hpp
 
 # The client's logic, with no I/O: used by the terminal client (and the tests)
 CORE_SRCS = src/core/util.cpp src/core/contacts.cpp src/core/handshake.cpp src/core/chatcore.cpp
@@ -33,8 +36,8 @@ server: src/server/server.cpp $(COMMON_SRCS) $(COMMON_HDRS)
 client: src/terminal/client.cpp $(CORE_SRCS) $(CORE_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
 	$(CXX) $(INCLUDES) $(CXXFLAGS) src/terminal/client.cpp $(CORE_SRCS) $(COMMON_SRCS) -o client $(LDLIBS)
 
-run_tests: $(TEST_SRCS) $(BOT_SRCS) $(BOT_HDRS) $(CORE_SRCS) $(CORE_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
-	$(CXX) $(INCLUDES) $(TEST_FLAGS) $(TEST_SRCS) $(BOT_SRCS) $(CORE_SRCS) $(COMMON_SRCS) -o run_tests $(LDLIBS)
+run_tests: $(TEST_SRCS) $(BOT_SRCS) $(BOT_HDRS) $(TUI_SRCS) $(TUI_HDRS) $(CORE_SRCS) $(CORE_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
+	$(CXX) $(INCLUDES) $(TEST_FLAGS) $(TEST_SRCS) $(BOT_SRCS) $(TUI_SRCS) $(CORE_SRCS) $(COMMON_SRCS) -o run_tests $(LDLIBS)
 
 loadgen: tools/loadgen.cpp $(BOT_SRCS) $(BOT_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
 	$(CXX) $(INCLUDES) $(LOADGEN_FLAGS) tools/loadgen.cpp $(BOT_SRCS) $(COMMON_SRCS) -o loadgen $(LDLIBS)
