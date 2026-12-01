@@ -1560,3 +1560,232 @@ TEST_CASE("chatcore: network news is NOTICE, anything suspicious is WARNING")
     forged.frames[0].body.back() ^= 0x01;
     CHECK(kindOfText(relayFrame(alice, bob, forged.frames[0]), "signature") == "WARNING");
 }
+
+// =====================================================================
+// who each event is about (UiEvent::peerId)
+// =====================================================================
+
+namespace
+{
+// the peer of the event whose text contains `part`; nullopt if no such event or no peer
+optional<PeerId> peerOfText(const Effects& e, const string& part)
+{
+    for (const UiEvent& ev : e.events)
+    {
+        if (ev.text.find(part) != string::npos)
+        {
+            return ev.peerId;
+        }
+    }
+    return nullopt;
+}
+
+// true if some event's text contains `part` and it has no peer
+bool aboutNobody(const Effects& e, const string& part)
+{
+    for (const UiEvent& ev : e.events)
+    {
+        if (ev.text.find(part) != string::npos)
+        {
+            return !ev.peerId.has_value();
+        }
+    }
+    return false;
+}
+}
+
+TEST_CASE("chatcore peers: a conversation's events name the other person")
+{
+    Client alice("alice"), bob("bob");
+    seesOnline(alice, {&bob});
+    seesOnline(bob, {&alice});
+    REQUIRE(says(typeAdd(alice, bob, "bob"), "Saved"));
+    REQUIRE(says(typeAdd(bob, alice, "alice"), "Saved"));
+
+    Effects chat = alice.type("/chat bob");
+    CHECK(peerOfText(chat, "Now chatting") == bob.pid());
+    CHECK(peerOfText(chat, "Establishing") == bob.pid());
+    vector<UiEvent> changed = eventsOf(chat, UiEventKind::CHAT_CHANGED);
+    REQUIRE(changed.size() == 1);
+    CHECK(changed[0].peerId == bob.pid());
+
+    Seen hello = pump(alice, chat, bob, Effects{});
+    vector<UiEvent> atAlice = ofKind(hello.atA, UiEventKind::CONNECTED);
+    vector<UiEvent> atBob = ofKind(hello.atB, UiEventKind::CONNECTED);
+    REQUIRE(atAlice.size() == 1);
+    REQUIRE(atBob.size() == 1);
+    CHECK(atAlice[0].peerId == bob.pid());
+    CHECK(atBob[0].peerId == alice.pid());
+
+    Effects sent = alice.type("hi bob");
+    vector<UiEvent> echo = eventsOf(sent, UiEventKind::SENT);
+    REQUIRE(echo.size() == 1);
+    CHECK(echo[0].peerId == bob.pid());
+
+    vector<UiEvent> got = eventsOf(relayFrame(alice, bob, sent.frames[0]), UiEventKind::MESSAGE);
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].peerId == alice.pid());
+
+    CHECK(peerOfText(alice.type("/chat bob"), "Already connected") == bob.pid());
+}
+
+TEST_CASE("chatcore peers: contacts commands name the contact")
+{
+    Client me, bob;
+    seesOnline(me, {&bob});
+
+    Effects saved = typeAdd(me, bob, "bob");
+    CHECK(peerOfText(saved, "Saved bob") == bob.pid());
+    CHECK(peerOfText(saved, "Only trust this") == bob.pid());
+
+    connect(me, bob);
+    me.type("/chat bob");
+    Effects removed = me.type("/remove bob");
+    CHECK(peerOfText(removed, "Contact removed") == bob.pid());
+    CHECK(peerOfText(removed, "Chat with bob closed") == bob.pid());
+
+    vector<UiEvent> closed = eventsOf(removed, UiEventKind::CHAT_CHANGED);
+    REQUIRE(closed.size() == 1);
+    CHECK_FALSE(closed[0].peerId.has_value());   // no chat selected now
+}
+
+TEST_CASE("chatcore peers: network notices and warnings name who they're about")
+{
+    Client alice("alice"), bob("bob");
+    alice.contacts[bob.pid()] = "bob";   // bob hasn't saved alice yet
+
+    Seen offer = pump(alice, alice.core.makeOfferTo(bob.pid()), bob, Effects{});
+    REQUIRE(offer.atB.size() == 1);
+    CHECK(offer.atB[0].peerId == alice.pid());   // "wants to chat"
+
+    CHECK(peerOfText(alice.receive(MsgType::USER_NOT_FOUND, bodyOf(bob.pid())), "not online") == bob.pid());
+
+    bob.contacts[alice.pid()] = "alice";
+    connect(alice, bob);
+    const string frame = sealedFrom(alice, bob, "alice : once");
+    bob.receive(MsgType::MESSAGE, frame);
+    CHECK(peerOfText(bob.receive(MsgType::MESSAGE, frame), "repeated") == alice.pid());
+
+    sealedFrom(alice, bob, "alice : lost");
+    CHECK(peerOfText(bob.receive(MsgType::MESSAGE, sealedFrom(alice, bob, "alice : next")), "never arrived") == alice.pid());
+
+    string tampered = sealedFrom(alice, bob, "alice : hi");
+    tampered.back() ^= 0x01;
+    CHECK(peerOfText(bob.receive(MsgType::MESSAGE, tampered), "decrypt") == alice.pid());
+
+    // a bad signature is shown under the ID the server claims sent it
+    Effects forged = alice.core.makeOfferTo(bob.pid());
+    forged.frames[0].body.back() ^= 0x01;
+    CHECK(peerOfText(relayFrame(alice, bob, forged.frames[0]), "signature") == alice.pid());
+}
+
+TEST_CASE("chatcore peers: events about nobody in particular have no peer")
+{
+    Client me, bob;
+    seesOnline(me, {&bob});
+
+    CHECK(aboutNobody(me.type("/add"), "Usage: /add"));
+    CHECK(aboutNobody(me.type("/chat x"), "No contacts yet"));
+    CHECK(aboutNobody(me.type("hello"), "No chat selected"));
+    CHECK(aboutNobody(me.type("/chta"), "Invalid command"));
+    for (const UiEvent& line : me.type("/users").events)
+    {
+        CHECK_FALSE(line.peerId.has_value());
+    }
+
+    // malformed frames: no trustworthy sender to name
+    CHECK(aboutNobody(me.receive(MsgType::MESSAGE, "short"), "Malformed"));
+    CHECK(aboutNobody(me.receive(MsgType::HANDSHAKE, "short"), "Malformed"));
+    CHECK(aboutNobody(me.receive(MsgType::USER_NOT_FOUND, "short"), "Malformed"));
+    CHECK(aboutNobody(me.receive(MsgType::ERROR_MSG, "Server full."), "Server full"));
+}
+
+// =====================================================================
+// read-only queries for the UI (contactList, currentChat)
+// =====================================================================
+
+TEST_CASE("chatcore contactList: every contact, sorted by name, with online and session state")
+{
+    Client me, zoe, amy, max, offline;
+    me.contacts[zoe.pid()] = "zoe";
+    me.contacts[amy.pid()] = "amy";
+    me.contacts[max.pid()] = "max";
+    me.contacts[offline.pid()] = "bob";
+    seesOnline(me, {&zoe, &amy, &max});
+
+    connect(me, zoe);                  // READY
+    me.core.makeOfferTo(amy.pid());    // OFFERED
+
+    const vector<ContactStatus> list = me.core.contactList();
+    REQUIRE(list.size() == 4);
+
+    vector<string> names;
+    for (const ContactStatus& c : list)
+    {
+        names.push_back(c.name);
+    }
+    CHECK(names == vector<string>{"amy", "bob", "max", "zoe"});   // by name, not by ID
+
+    CHECK(list[0].id == amy.pid());
+    CHECK(list[0].online);
+    CHECK(list[0].state == SessionState::OFFERED);
+
+    CHECK(list[1].id == offline.pid());
+    CHECK_FALSE(list[1].online);
+    CHECK(list[1].state == SessionState::NONE);
+
+    CHECK(list[2].online);
+    CHECK(list[2].state == SessionState::NONE);
+
+    CHECK(list[3].online);
+    CHECK(list[3].state == SessionState::READY);
+}
+
+TEST_CASE("chatcore contactList: looking never changes anything")
+{
+    Client me, bob, carol;
+    me.contacts[bob.pid()] = "bob";
+    me.contacts[carol.pid()] = "carol";
+    seesOnline(me, {&bob});
+
+    const ChatCore& readOnly = me.core;   // the queries work on a const core
+    for (int i = 0; i < 3; ++i)
+    {
+        readOnly.contactList();
+        readOnly.currentChat();
+    }
+    CHECK(me.sessions.empty());   // no empty sessions were created for contacts
+    CHECK(me.online == set<PeerId>{bob.pid()});
+    CHECK(me.contacts.size() == 2);
+}
+
+TEST_CASE("chatcore contactList: no contacts gives an empty list")
+{
+    Client me;
+    CHECK(me.core.contactList().empty());
+}
+
+TEST_CASE("chatcore currentChat: follows /chat and /remove")
+{
+    Client me, bob, carol;
+    seesOnline(me, {&bob, &carol});
+    REQUIRE(says(typeAdd(me, bob, "bob"), "Saved"));
+    REQUIRE(says(typeAdd(me, carol, "carol"), "Saved"));
+
+    CHECK_FALSE(me.core.currentChat().has_value());
+
+    me.type("/chat bob");
+    CHECK(me.core.currentChat() == bob.pid());
+
+    me.type("/chat nobody");                        // a failed /chat keeps the current one
+    CHECK(me.core.currentChat() == bob.pid());
+
+    me.type("/chat carol");
+    CHECK(me.core.currentChat() == carol.pid());
+
+    me.type("/remove bob");                         // not the current chat: unchanged
+    CHECK(me.core.currentChat() == carol.pid());
+
+    me.type("/remove carol");
+    CHECK_FALSE(me.core.currentChat().has_value());
+}
