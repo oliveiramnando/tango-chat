@@ -115,7 +115,7 @@ bool handleKeys(App& app, Stop& why)
             case KeyResult::SUBMIT:
             {
                 const string line = app.input.text;
-                app.input.text.clear();
+                app.input = InputLine{};
                 if (line == "q()")
                 {
                     why = Stop::QUIT;
