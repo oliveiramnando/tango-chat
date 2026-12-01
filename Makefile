@@ -2,7 +2,7 @@ CXX      = g++
 CXXFLAGS = -std=c++20 -Wall -Wextra -g
 # Where the project's headers are. Kept out of CXXFLAGS, so overriding
 # CXXFLAGS (as CI does, to add -Werror) can't drop them.
-INCLUDES = -Isrc/common -Isrc/core -Isrc/bot -Isrc/tui
+INCLUDES = -Isrc/common -Isrc/core -Isrc/bot -Isrc/tui -Isrc/frontend
 LDLIBS   = -lsodium
 
 # Code shared by the client, the server and the tests
@@ -21,6 +21,10 @@ TUI_HDRS = src/tui/uistate.hpp
 CORE_SRCS = src/core/util.cpp src/core/contacts.cpp src/core/handshake.cpp src/core/chatcore.cpp
 CORE_HDRS = src/core/util.hpp src/core/contacts.hpp src/core/handshake.hpp src/core/chatcore.hpp
 
+# Startup shared by both front ends
+FRONTEND_SRCS = src/frontend/startup.cpp
+FRONTEND_HDRS = src/frontend/startup.hpp
+
 TEST_FLAGS = $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all
 TEST_SRCS  = $(wildcard tests/test_*.cpp)
 
@@ -33,8 +37,8 @@ all: server client
 server: src/server/server.cpp $(COMMON_SRCS) $(COMMON_HDRS)
 	$(CXX) $(INCLUDES) $(CXXFLAGS) src/server/server.cpp $(COMMON_SRCS) -o server $(LDLIBS)
 
-client: src/terminal/client.cpp $(CORE_SRCS) $(CORE_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
-	$(CXX) $(INCLUDES) $(CXXFLAGS) src/terminal/client.cpp $(CORE_SRCS) $(COMMON_SRCS) -o client $(LDLIBS)
+client: src/terminal/client.cpp $(FRONTEND_SRCS) $(FRONTEND_HDRS) $(CORE_SRCS) $(CORE_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
+	$(CXX) $(INCLUDES) $(CXXFLAGS) src/terminal/client.cpp $(FRONTEND_SRCS) $(CORE_SRCS) $(COMMON_SRCS) -o client $(LDLIBS)
 
 run_tests: $(TEST_SRCS) $(BOT_SRCS) $(BOT_HDRS) $(TUI_SRCS) $(TUI_HDRS) $(CORE_SRCS) $(CORE_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
 	$(CXX) $(INCLUDES) $(TEST_FLAGS) $(TEST_SRCS) $(BOT_SRCS) $(TUI_SRCS) $(CORE_SRCS) $(COMMON_SRCS) -o run_tests $(LDLIBS)
