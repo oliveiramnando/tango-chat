@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <string>
+#include <algorithm>
 
 #include "util.hpp"
 #include "net.hpp"
@@ -97,6 +98,37 @@ Effects ChatCore::makeOfferTo(const PeerId& peer)
     }
 
     return out;
+}
+
+vector<ContactStatus> ChatCore::contactList() const
+{
+    vector<ContactStatus> list;
+    for (const auto& [contactId, contactName] : contacts)
+    {
+        ContactStatus status{};
+        status.id = contactId;
+        status.name = contactName;
+        status.online = userIds.contains(contactId);
+        
+        auto it = sessions.find(contactId);
+        if (it != sessions.end())
+        {
+            status.state = it->second.state;
+        }
+
+        list.push_back(status);
+    }
+
+    std::sort(list.begin(), list.end(), [](const ContactStatus& a, const ContactStatus& b) {
+        return a.name < b.name;
+    });
+
+    return list;
+}
+
+optional<PeerId> ChatCore::currentChat() const
+{
+    return currentPeer;
 }
 
 
