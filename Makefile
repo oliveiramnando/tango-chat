@@ -13,17 +13,29 @@ COMMON_HDRS = src/common/net.hpp src/common/crypto.hpp
 BOT_SRCS = src/bot/botclient.cpp
 BOT_HDRS = src/bot/botclient.hpp
 
+# Startup shared by both front ends: profile, connecting, login, chat name
+FRONTEND_SRCS = src/frontend/startup.cpp
+FRONTEND_HDRS = src/frontend/startup.hpp
+
 # The full-screen front end's state: what each pane shows (no drawing, so it is unit-tested)
 TUI_SRCS = src/tui/uistate.cpp
 TUI_HDRS = src/tui/uistate.hpp
 
+# The full-screen front end's drawing and main loop (ncurses)
+TANGO_SRCS = src/tui/tango.cpp src/tui/screen.cpp src/tui/view.cpp
+TANGO_HDRS = src/tui/screen.hpp src/tui/view.hpp
+
+# ncurses with wide-character support, for UTF-8 text. On macOS the system
+# library already has it and is called plain ncurses.
+ifeq ($(shell uname -s),Darwin)
+NCURSES_LIBS = -lncurses
+else
+NCURSES_LIBS = -lncursesw
+endif
+
 # The client's logic, with no I/O: used by the terminal client (and the tests)
 CORE_SRCS = src/core/util.cpp src/core/contacts.cpp src/core/handshake.cpp src/core/chatcore.cpp
 CORE_HDRS = src/core/util.hpp src/core/contacts.hpp src/core/handshake.hpp src/core/chatcore.hpp
-
-# Startup shared by both front ends
-FRONTEND_SRCS = src/frontend/startup.cpp
-FRONTEND_HDRS = src/frontend/startup.hpp
 
 TEST_FLAGS = $(CXXFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=all
 TEST_SRCS  = $(wildcard tests/test_*.cpp)
@@ -32,13 +44,16 @@ TEST_SRCS  = $(wildcard tests/test_*.cpp)
 # because we want to measure the server, not the tool's own overhead.
 LOADGEN_FLAGS = -std=c++20 -Wall -Wextra -O2 -pthread
 
-all: server client
+all: server client tango
 
 server: src/server/server.cpp $(COMMON_SRCS) $(COMMON_HDRS)
 	$(CXX) $(INCLUDES) $(CXXFLAGS) src/server/server.cpp $(COMMON_SRCS) -o server $(LDLIBS)
 
 client: src/terminal/client.cpp $(FRONTEND_SRCS) $(FRONTEND_HDRS) $(CORE_SRCS) $(CORE_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
 	$(CXX) $(INCLUDES) $(CXXFLAGS) src/terminal/client.cpp $(FRONTEND_SRCS) $(CORE_SRCS) $(COMMON_SRCS) -o client $(LDLIBS)
+
+tango: $(TANGO_SRCS) $(TANGO_HDRS) $(TUI_SRCS) $(TUI_HDRS) $(FRONTEND_SRCS) $(FRONTEND_HDRS) $(CORE_SRCS) $(CORE_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
+	$(CXX) $(INCLUDES) $(CXXFLAGS) $(TANGO_SRCS) $(TUI_SRCS) $(FRONTEND_SRCS) $(CORE_SRCS) $(COMMON_SRCS) -o tango $(LDLIBS) $(NCURSES_LIBS)
 
 run_tests: $(TEST_SRCS) $(BOT_SRCS) $(BOT_HDRS) $(TUI_SRCS) $(TUI_HDRS) $(CORE_SRCS) $(CORE_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
 	$(CXX) $(INCLUDES) $(TEST_FLAGS) $(TEST_SRCS) $(BOT_SRCS) $(TUI_SRCS) $(CORE_SRCS) $(COMMON_SRCS) -o run_tests $(LDLIBS)
@@ -50,6 +65,6 @@ test: run_tests server
 	./run_tests
 
 clean:
-	rm -f server client run_tests loadgen server_test.log
+	rm -f server client tango run_tests loadgen server_test.log
 
 .PHONY: all clean test
