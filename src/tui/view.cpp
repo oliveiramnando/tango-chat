@@ -78,9 +78,66 @@ void drawSidebar(WINDOW* win, const ChatCore& core, const UiState& ui)
     }
 }
 
-void drawHeader(WINDOW* win, [[maybe_unused]] const ChatCore& core, [[maybe_unused]] const UiState& ui)
+void drawHeader(WINDOW* win, const ChatCore& core, const UiState& ui)
 {
-    mvwaddstr(win, 0, 0, "header (part 4)");
+    const int w = getmaxx(win);
+
+    // what to show on the left (who) and on the right (the connection)
+    std::string title;
+    std::string status;
+    attr_t statusAttr = A_NORMAL;
+
+    const std::optional<PeerId> shown = ui.shownPeer();
+    if (!shown)
+    {
+        title = " Console";
+        status = "/chat name to start talking ";
+    }
+    else
+    {
+        // not a contact: fall back to the fingerprint of their ID
+        title = " " + idFingerPrint(shown->data());
+        status = "not connected ";
+
+        for (const ContactStatus& c : core.contactList())
+        {
+            if (c.id != *shown)
+            {
+                continue;
+            }
+            title = " " + c.name;
+            if (!c.online)
+            {
+                status = "offline ";
+            }
+            else if (c.state == SessionState::READY)
+            {
+                status = "secure  " + ui.fingerprintOf(c.id) + " ";
+                statusAttr = COLOR_PAIR(PAIR_SECURE);
+            }
+            else if (c.state == SessionState::OFFERED)
+            {
+                status = "connecting... ";
+            }
+            break;
+        }
+    }
+
+    // reversed bar across the whole row
+    wattrset(win, A_REVERSE);
+    mvwhline(win, 0, 0, ' ', w);
+
+    wattrset(win, A_REVERSE | A_BOLD);
+    mvwaddnstr(win, 0, 0, title.c_str(), w);
+
+    // status on the right only if it fits beside the title
+    const int col = w - static_cast<int>(status.size());
+    if (col > static_cast<int>(title.size()) + 1)
+    {
+        wattrset(win, A_REVERSE | statusAttr);
+        mvwaddnstr(win, 0, col, status.c_str(), w - col);
+    }
+    wattrset(win, A_NORMAL);
 }
 
 void drawMessages(WINDOW* win, [[maybe_unused]] const UiState& ui)
