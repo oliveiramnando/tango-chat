@@ -35,6 +35,8 @@ struct UiEvent
     std::string name;
     std::string text;
     std::string fingerprint;
+
+    std::optional<PeerId> peerId; // who this event is about
 };
 
 struct Effects
@@ -44,6 +46,13 @@ struct Effects
     bool fatal = false;
 };
 
+struct ContactStatus
+{
+    PeerId id;
+    std::string name;
+    bool online = false;
+    SessionState state = SessionState::NONE;
+};
 
 class ChatCore 
 {
@@ -55,6 +64,9 @@ public:
     Effects makeOfferTo(const PeerId& peer);
 
     Effects onInput(const std::string& line);   // user entered this line
+
+    std::vector<ContactStatus> contactList() const;
+    std::optional<PeerId> currentChat() const;
 
 private:
     const Identity& me;
