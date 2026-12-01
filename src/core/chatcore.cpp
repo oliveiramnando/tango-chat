@@ -92,6 +92,7 @@ Effects ChatCore::makeOfferTo(const PeerId& peer)
         UiEvent warn{};
         warn.kind = UiEventKind::WARNING;
         warn.text = "Failed to send handshake to " + displayName(contacts, peer) + ".";
+        warn.peerId = peer;
         out.events.push_back(warn);
     }
 
@@ -119,6 +120,7 @@ void ChatCore::onMessage(const string& body, Effects& out)
         UiEvent warn{};
         warn.kind = UiEventKind::WARNING;
         warn.text = "Message from unknown or unsecured peer rejected.";
+        warn.peerId = sender;
         out.events.push_back(warn);
         return;
     }
@@ -132,6 +134,7 @@ void ChatCore::onMessage(const string& body, Effects& out)
         UiEvent warn{};
         warn.kind = UiEventKind::WARNING;
         warn.text = "Failed to decrypt message.";
+        warn.peerId = sender;
         out.events.push_back(warn);
         return;
     }
@@ -140,6 +143,7 @@ void ChatCore::onMessage(const string& body, Effects& out)
         UiEvent warn{};
         warn.kind = UiEventKind::WARNING;
         warn.text = "Rejected a repeated or out-of-order message from " + displayName(contacts, sender) + ".";
+        warn.peerId = sender;
         out.events.push_back(warn);
         return;
     }
@@ -148,6 +152,7 @@ void ChatCore::onMessage(const string& body, Effects& out)
         UiEvent warn{};
         warn.kind = UiEventKind::WARNING;
         warn.text = "Warning: " + to_string(skipped) + " earlier message(s) from " + displayName(contacts, sender) + " never arrived.";
+        warn.peerId = sender;
         out.events.push_back(warn);
     }
 
@@ -157,6 +162,7 @@ void ChatCore::onMessage(const string& body, Effects& out)
         UiEvent warn{};
         warn.kind = UiEventKind::WARNING;
         warn.text = "Client sender does not have a name.";
+        warn.peerId = sender;
         out.events.push_back(warn);
         return;
     }
@@ -165,6 +171,7 @@ void ChatCore::onMessage(const string& body, Effects& out)
     message.kind = UiEventKind::MESSAGE;
     message.name = displayName(contacts, sender);
     message.text = sanitizeForTerminal(nameAndMessage.substr(colonIdx + 3));
+    message.peerId = sender;
 
     out.events.push_back(message);
 }
@@ -193,6 +200,7 @@ void ChatCore::onHandshake(const string& body, Effects& out)
             UiEvent warn{};
             warn.kind = UiEventKind::WARNING;
             warn.text = "Malformed payload received.";
+            warn.peerId = sender;
             out.events.push_back(warn);
             return;
         }
@@ -201,6 +209,7 @@ void ChatCore::onHandshake(const string& body, Effects& out)
             UiEvent warn{};
             warn.kind = UiEventKind::WARNING;
             warn.text = "Unknown handshake type. Rejected.";
+            warn.peerId = sender;
             out.events.push_back(warn);
             return;
         }
@@ -209,6 +218,7 @@ void ChatCore::onHandshake(const string& body, Effects& out)
             UiEvent warn{};
             warn.kind = UiEventKind::WARNING;
             warn.text = string("Malformed ") + (h.kind == HandshakeType::OFFER ? "Offer" : "Reply") + " payload received.";
+            warn.peerId = sender;
             out.events.push_back(warn);
             return;
         }
@@ -217,6 +227,7 @@ void ChatCore::onHandshake(const string& body, Effects& out)
             UiEvent warn{};
             warn.kind = UiEventKind::WARNING;
             warn.text = string((h.kind == HandshakeType::OFFER ? "Offer" : "Reply")) + " signature invalid. Rejected.";
+            warn.peerId = sender;
             out.events.push_back(warn);
             return;
         }
@@ -229,6 +240,7 @@ void ChatCore::onHandshake(const string& body, Effects& out)
             UiEvent notice{};
             notice.kind = UiEventKind::NOTICE;
             notice.text = "Unknown [" + idFingerPrint(sender.data()) + "] wants to chat. Compare fingerprints, then /users and /add them.";
+            notice.peerId = sender;
             out.events.push_back(notice);
 
             notifiedUnknown.insert(sender);
@@ -246,6 +258,7 @@ void ChatCore::onHandshake(const string& body, Effects& out)
                 UiEvent warn{};
                 warn.kind = UiEventKind::WARNING;
                 warn.text = "Failed to reply to handshake.";
+                warn.peerId = sender;
                 out.events.push_back(warn);
 
                 wipeSession(s);
@@ -259,6 +272,7 @@ void ChatCore::onHandshake(const string& body, Effects& out)
                 UiEvent warn{};
                 warn.kind = UiEventKind::WARNING;
                 warn.text = "Failed to resend offer.";
+                warn.peerId = sender;
                 out.events.push_back(warn);
 
                 wipeSession(s);
@@ -271,6 +285,7 @@ void ChatCore::onHandshake(const string& body, Effects& out)
                 UiEvent warn{};
                 warn.kind = UiEventKind::WARNING;
                 warn.text = "Failed to derive session keys. Handshake rejected.";
+                warn.peerId = sender;
                 out.events.push_back(warn);
 
                 wipeSession(s);
@@ -287,6 +302,7 @@ void ChatCore::onHandshake(const string& body, Effects& out)
     conn.kind = UiEventKind::CONNECTED;
     conn.name = displayName(contacts, sender);
     conn.fingerprint = sessionFingerPrint(s);
+    conn.peerId = sender;
 
     out.events.push_back(conn);
 }
@@ -316,6 +332,7 @@ void ChatCore::onUserNotFound(const string& body, Effects& out)
     UiEvent notfound{};
     notfound.kind = UiEventKind::NOTICE;
     notfound.text = displayName(contacts, missing) + " is not online.";
+    notfound.peerId = missing;
     out.events.push_back(notfound);
     
     // any session with them is stale
@@ -581,6 +598,7 @@ void ChatCore::cmdAdd(const std::vector<std::string>& cmdArgs, Effects& out)
                 UiEvent info{};
                 info.kind = UiEventKind::INFO;
                 info.text = "Saved " + newName + " (" + idFingerPrint(selected.data()) + ").";
+                info.peerId = selected;
                 out.events.push_back(info);
                 
                 info.kind = UiEventKind::INFO;
@@ -637,7 +655,8 @@ void ChatCore::cmdRemove(const std::vector<std::string>& cmdArgs, Effects& out)
         {
             UiEvent info{};
             info.kind = UiEventKind::INFO;
-            info.text =  "Contact removed: " + contactName + " (" + idFingerPrint(contactId->data()) + ")";
+            info.text =  "Contact removed: " + contactName + " (" + idFingerPrint(contactId->data()) + ")"; 
+            info.peerId = *contactId;
             out.events.push_back(info);
 
             // end any session with them
@@ -657,6 +676,7 @@ void ChatCore::cmdRemove(const std::vector<std::string>& cmdArgs, Effects& out)
                 out.events.push_back(chatChange);
 
                 info.text =  "Chat with " + contactName + " closed.";
+                info.peerId = *contactId;
                 out.events.push_back(info);
             }
         }
@@ -711,6 +731,7 @@ void ChatCore::cmdChat(const std::vector<std::string>& cmdArgs, Effects& out)
             UiEvent info{};
             info.kind = UiEventKind::INFO;
             info.text = "Now chatting with " + peerName;
+            info.peerId = selected;
             out.events.push_back(info);
 
             currentPeer = selected;
@@ -718,6 +739,7 @@ void ChatCore::cmdChat(const std::vector<std::string>& cmdArgs, Effects& out)
             UiEvent chatChange{};
             chatChange.kind = UiEventKind::CHAT_CHANGED;
             chatChange.name = peerName;
+            chatChange.peerId = selected;
             out.events.push_back(chatChange);
 
             auto it = sessions.find(selected);
@@ -727,6 +749,7 @@ void ChatCore::cmdChat(const std::vector<std::string>& cmdArgs, Effects& out)
                 UiEvent info{};
                 info.kind = UiEventKind::INFO;
                 info.text = "Already connected to " + peerName + ".";
+                info.peerId = selected;
                 out.events.push_back(info);
             }
             else
@@ -737,6 +760,7 @@ void ChatCore::cmdChat(const std::vector<std::string>& cmdArgs, Effects& out)
                 UiEvent info{};
                 info.kind = UiEventKind::INFO;
                 info.text = (retrying ? "No reply yet, sending a new offer..." : "Establishing secure connection...");
+                info.peerId = selected;
                 out.events.push_back(info);
 
                 Effects offer = makeOfferTo(selected);
@@ -804,6 +828,7 @@ void ChatCore::sendText(const string& line, Effects& out)
     UiEvent sent{};
     sent.kind = UiEventKind::SENT;
     sent.text = line;
+    sent.peerId = *currentPeer;
     out.events.push_back(sent);
 }
 

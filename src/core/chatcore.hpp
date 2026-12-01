@@ -35,6 +35,8 @@ struct UiEvent
     std::string name;
     std::string text;
     std::string fingerprint;
+
+    std::optional<PeerId> peerId; // who this event is about
 };
 
 struct Effects
