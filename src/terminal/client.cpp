@@ -15,9 +15,6 @@
 #include <arpa/inet.h>
 
 #include <string>
-#include <thread>
-#include <mutex>
-#include <atomic>
 
 #include <termios.h>
 #include <csignal>
@@ -26,6 +23,8 @@
 
 #include <filesystem>
 #include <cctype>
+
+#include <poll.h>
 
 #include "net.hpp"
 #include "crypto.hpp"
@@ -36,15 +35,11 @@
 using namespace std;
 
 string inputBuffer;
-mutex terminalMutex;
 termios origTerminal{};
-atomic<bool> quitting = false;
-
-set<PeerId> userIds;
 
 string promptTarget;
 
-void redrawPrompt()     // caller must hold terminalMutex.
+void redrawPrompt()
 {
     cout << "\r\033[K\033[92myou\033[0m";
     if (!promptTarget.empty())
@@ -76,7 +71,6 @@ bool prepareProfileDir(const string& profile, string& dir)
 
 void showEvent(const UiEvent& event)
 {
-    // caller must hold terminal mutex
     switch (event.kind)
     {
         case UiEventKind::MESSAGE:
@@ -106,10 +100,9 @@ void showEvent(const UiEvent& event)
 
 bool applyEffects(int clientSocket, const Effects& e)
 {
-    // caller must hold terminal mutex
     for (const auto& frame : e.frames)
     {
-        sendFrame(clientSocket, frame.type, frame.body);    // failed send == connections gone; receipe loop will notice
+        sendFrame(clientSocket, frame.type, frame.body);    // failed send == connections gone; receive loop will notice
     }
 
     cout << "\r\033[K";
@@ -123,90 +116,107 @@ bool applyEffects(int clientSocket, const Effects& e)
     return !e.fatal;
 }
 
-
-void receiveMsg(int clientSocket, ChatCore& core)
+bool handleServer(int sock, ChatCore& core)
 {
+    MsgType type{};
+    string body{};
+    if(!receiveFrame(sock, type, body))
+    {
+        cout << "\r\033[K";
+        cerr << "Disconnected from server." << endl;
+        return false;
+    }
+
+    return applyEffects(sock, core.onFrame(type, body));
+}
+
+bool handleKeyboard(int sock, ChatCore& core)
+{
+    char buf[256];
+
+    ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+
+    if (n <= 0)
+    {
+        return false;   // keyboard closed, so exit
+    }
+
+    for (ssize_t i = 0; i < n; ++i)
+    {
+        const char ch = buf[i];
+        // enter or ctrl+c
+        if (ch == '\n' || ch == '\r' || ch == 3)
+        {
+            if (inputBuffer == "q()" || ch == 3)
+            {
+                cout << "\r\033[2K";
+                cout << "Exiting program..." << endl;
+                return false;
+            }
+            string line(inputBuffer.begin(), inputBuffer.end());
+            inputBuffer.clear();
+            applyEffects(sock, core.onInput(line));
+            continue;
+        }
+
+        // backspace
+        if (ch == 127 || ch == '\b')
+        {
+            if (!inputBuffer.empty())
+            { 
+                inputBuffer.pop_back();
+            }
+        }
+        // char
+        else if (ch >= 32 && ch <= 126)
+        {
+            inputBuffer += ch;
+        }
+    }
+    redrawPrompt();
+    return true;
+}
+
+void runLoop(int sock, ChatCore& core)
+{
+    redrawPrompt();
+
+    const int numFds = 2;
+    struct pollfd fds[numFds];
+    
+    fds[0] = {STDIN_FILENO, POLLIN, 0};
+    fds[1] = {sock, POLLIN, 0};
+
     while (true)
     {
-        MsgType type;
-        string body{};
-        if(!receiveFrame(clientSocket, type, body))
+        int ready = poll(fds, numFds, -1);
+        if (ready < 0)
         {
-            if (quitting) { break; }
+            if (errno == EINTR)
             {
-                lock_guard<mutex> lock(terminalMutex);
-                cout << "\r\033[K";
-                cerr << "Error receiving frame." << endl;
+                continue; // interrupted by signal, retry
             }
-            exit(0);
+            cerr << "Poll error: " << strerror(errno) << endl;
+            break;
         }
 
-        // branch by type here
-        bool keepGoing;
+        if (fds[0].revents & (POLLIN | POLLHUP))
         {
-            lock_guard<mutex> lock(terminalMutex);
-            keepGoing = applyEffects(clientSocket, core.onFrame(type, body));
+            if (!handleKeyboard(sock, core))
+            {
+                break;
+            }
         }
-        if (!keepGoing) 
+
+        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR))
         {
-            exit(1);
-        }
-    }
-}
-
-void sendMsg(int clientSocket, ChatCore& core)
-{
-    {
-        lock_guard<mutex> lock(terminalMutex);
-        redrawPrompt();
-    }
-
-    char ch;
-
-    while (read(STDIN_FILENO, &ch, 1) == 1)
-    {
-        if (quitting) { break; }
-        {
-            lock_guard<mutex> lock(terminalMutex);
-
-            // enter or ctrl+c
-            if (ch == '\n' || ch == '\r' || ch == 3)
+            if (!handleServer(sock, core))
             {
-                if (inputBuffer == "q()" || ch == 3)
-                {
-                    cout << "\r\033[2K";
-                    cout << "Exiting program..." << endl;
-                    quitting = true;
-                    shutdown(clientSocket, SHUT_RDWR);
-                    break;
-                }
-
-                string line(inputBuffer.begin(), inputBuffer.end());
-                inputBuffer.clear();
-                applyEffects(clientSocket, core.onInput(line));
-
-                continue;
+                break;
             }
-
-            // backspace
-            if (ch == 127 || ch == '\b')
-            {
-                if (!inputBuffer.empty())
-                { 
-                    inputBuffer.pop_back();
-                }
-            }
-            // char
-            else if (ch >= 32 && ch <= 126)
-            {
-                inputBuffer += ch;
-            }
-
-	        redrawPrompt();
         }
     }
 }
-
 
 int main(int argc, char* argv[])
 {
@@ -392,14 +402,10 @@ int main(int argc, char* argv[])
     tcsetattr(STDIN_FILENO, TCSANOW, &modTerminal);
 
     map<PeerId, Session> sessions;
+    set<PeerId> userIds;
     ChatCore core(id, sessions, contacts, userIds, name, contactsPath);
 
-    // threads
-    thread threadReceive(receiveMsg, clientSocket, ref(core));
-    thread threadSend(sendMsg, clientSocket, ref(core));
-
-    threadReceive.join();
-    threadSend.join();
+    runLoop(clientSocket, core);
 
     sodium_memzero(id.sk, sizeof(id.sk));
 
