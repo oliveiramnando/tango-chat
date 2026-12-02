@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <vector>
 
 #include <poll.h>
 #include <unistd.h>
@@ -66,7 +67,7 @@ void redraw(App& app)
     werase(s.messages);
     werase(s.input);
 
-    drawSidebar(s.sidebar, app.core, app.ui);
+    drawSidebar(s.sidebar, app.core, app.ui, app.input);
     drawHeader(s.header, app.core, app.ui);
     drawMessages(s.messages, app.ui);
     drawInput(s.input, app.input, app.core);
@@ -106,7 +107,13 @@ bool handleKeys(App& app, Stop& why)
             continue;
         }
 
-        const Action action = app.input.handle(toKey(ch));
+        std::vector<PeerId> order;
+        for (const ContactStatus& c : app.core.contactList())
+        {
+            order.push_back(c.id);
+        }
+
+        const Action action = app.input.handle(toKey(ch), order);
         switch (action.kind)
         {
             case ActionKind::NONE:
@@ -121,6 +128,16 @@ bool handleKeys(App& app, Stop& why)
                     return false;
                 }
                 applyEffects(app, app.core.onInput(action.line));
+                break;
+            case ActionKind::OPEN_CHAT:
+                for (const ContactStatus& c : app.core.contactList())
+                {
+                    if (c.id == action.peer)
+                    {
+                        applyEffects(app, app.core.onInput("/chat " + c.name));
+                        break;
+                    }
+                }
                 break;
         }
     }
