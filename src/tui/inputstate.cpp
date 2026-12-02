@@ -6,12 +6,11 @@ Action InputState::handle(const Key& key)
     switch (getMode())
     {
         case Mode::NORMAL:
-            handleNormal(key);
-            break;
+            return handleNormal(key);
         case Mode::INSERT:
-            handleInsert(key);
-            break;
+            return handleInsert(key);
     }
+    return Action{};
 }
 
 Mode InputState::getMode() const
@@ -30,13 +29,24 @@ size_t InputState::getCursor() const
 }
 
 
-
-
 Action InputState::handleNormal(const Key& key)
 {
     Action act{};
 
-    return act;
+    switch (key.code)
+    {
+        case KeyCode::CHAR:
+            if (key.ch == 'i')
+            {
+                mode = Mode::INSERT;
+            }
+            return act;
+        case KeyCode::CTRL_C:
+            act.kind = ActionKind::QUIT;
+            return act;
+        default:
+            return act;
+    }
 }
 
 Action InputState::handleInsert(const Key& key)
@@ -111,4 +121,5 @@ Action InputState::handleInsert(const Key& key)
             cursor = 0;
             return act;
     }
+    return act;
 }
