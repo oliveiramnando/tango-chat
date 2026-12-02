@@ -431,3 +431,173 @@ TEST_CASE("selection: random keys never open a chat with someone outside the lis
         }
     }
 }
+
+// =====================================================================
+// the : command line (step 4)
+// =====================================================================
+
+namespace
+{
+// presses ':' then types `text` (no Enter)
+void openCommand(InputState& in, const string& text = "")
+{
+    in.handle(letter(':'));
+    typeText(in, text);
+}
+
+// a whole command, Enter included; returns what Enter produced
+Action runCommand(InputState& in, const string& text)
+{
+    openCommand(in, text);
+    return in.handle(key(KeyCode::ENTER));
+}
+}
+
+TEST_CASE("command: ':' opens the command line, empty, without typing a ':'")
+{
+    InputState in;
+    in.handle(letter(':'));
+    CHECK(in.getMode() == Mode::COMMAND);
+    CHECK(in.getCommand().text.empty());
+    CHECK(in.getText().empty());
+}
+
+TEST_CASE("command: q and quit quit, with or without spaces around them")
+{
+    for (const string& text : {string("q"), string("quit"), string(" q"), string("quit  "), string("  q  ")})
+    {
+        CAPTURE(text);
+        InputState in;
+        CHECK(runCommand(in, text).kind == ActionKind::QUIT);
+    }
+}
+
+TEST_CASE("command: anything else becomes the same line with a slash")
+{
+    InputState in;
+    Action a = runCommand(in, "chat bob");
+    CHECK(a.kind == ActionKind::SUBMIT);
+    CHECK(a.line == "/chat bob");
+
+    a = runCommand(in, "  add 2 carol ");        // trimmed at both ends, inner spaces kept
+    CHECK(a.line == "/add 2 carol");
+
+    a = runCommand(in, "users");
+    CHECK(a.line == "/users");
+}
+
+TEST_CASE("command: q is only a whole word")
+{
+    InputState in;
+    // these are not :q, so they go to the core, which decides what they mean
+    for (const string& text : {string("qq"), string("quitnow"), string("q bob"), string("Q")})
+    {
+        CAPTURE(text);
+        const Action a = runCommand(in, text);
+        CHECK(a.kind == ActionKind::SUBMIT);
+        CHECK(a.line == "/" + text);
+    }
+}
+
+TEST_CASE("command: an empty or all-spaces command does nothing")
+{
+    for (const string& text : {string(""), string("   ")})
+    {
+        CAPTURE(text.size());
+        InputState in;
+        CHECK(runCommand(in, text).kind == ActionKind::NONE);
+        CHECK(in.getMode() == Mode::NORMAL);
+    }
+}
+
+TEST_CASE("command: Enter goes back to NORMAL and clears the command line")
+{
+    InputState in;
+    runCommand(in, "users");
+    CHECK(in.getMode() == Mode::NORMAL);
+    CHECK(in.getCommand().text.empty());
+    CHECK(in.getCommand().cursor == 0);
+
+    in.handle(letter(':'));                      // the next ':' starts empty
+    CHECK(in.getCommand().text.empty());
+}
+
+TEST_CASE("command: Esc and Ctrl+C cancel without running anything; Ctrl+C doesn't quit")
+{
+    for (KeyCode cancel : {KeyCode::ESC, KeyCode::CTRL_C})
+    {
+        CAPTURE(int(cancel));
+        InputState in;
+        openCommand(in, "q");
+        const Action a = in.handle(key(cancel));
+        CHECK(a.kind == ActionKind::NONE);
+        CHECK(in.getMode() == Mode::NORMAL);
+
+        in.handle(letter(':'));
+        CHECK(in.getCommand().text.empty());     // the cancelled "q" is gone
+    }
+}
+
+TEST_CASE("command: Backspace deletes, and on an empty line cancels")
+{
+    InputState in;
+    openCommand(in, "ab");
+    in.handle(key(KeyCode::BACKSPACE));
+    CHECK(in.getCommand().text == "a");
+    CHECK(in.getMode() == Mode::COMMAND);
+    in.handle(key(KeyCode::BACKSPACE));
+    CHECK(in.getCommand().text.empty());
+    CHECK(in.getMode() == Mode::COMMAND);        // emptied, still open
+    in.handle(key(KeyCode::BACKSPACE));
+    CHECK(in.getMode() == Mode::NORMAL);         // Backspace on empty: cancel
+}
+
+TEST_CASE("command: the editing keys work on the command line")
+{
+    InputState in;
+    openCommand(in, "chat bb");
+    in.handle(key(KeyCode::LEFT));
+    in.handle(letter('o'));                      // chat bob
+    in.handle(key(KeyCode::HOME));
+    in.handle(key(KeyCode::DELETE));             // hat bob
+    in.handle(letter('c'));                      // chat bob
+    CHECK(in.handle(key(KeyCode::ENTER)).line == "/chat bob");
+}
+
+TEST_CASE("command: typing a command never touches the half-typed message")
+{
+    InputState in;
+    in.handle(letter('i'));
+    typeText(in, "half a mess");
+    in.handle(key(KeyCode::ESC));
+
+    runCommand(in, "users");
+    openCommand(in, "something");
+    in.handle(key(KeyCode::ESC));
+
+    CHECK(in.getText() == "half a mess");
+    CHECK(in.getCursor() == 11);
+    in.handle(letter('i'));
+    typeText(in, "age");
+    CHECK(in.handle(key(KeyCode::ENTER)).line == "half a message");
+}
+
+TEST_CASE("command: in INSERT mode ':' is just a character")
+{
+    InputState in = inserting("time 10");
+    in.handle(letter(':'));
+    typeText(in, "30");
+    CHECK(in.getText() == "time 10:30");
+    CHECK(in.getMode() == Mode::INSERT);
+}
+
+TEST_CASE("command: selection and focus are untouched by commands")
+{
+    InputState in;
+    in.handle(letter('j'), THREE);
+    in.handle(letter('j'), THREE);
+    REQUIRE(in.getSelected() == BOB);
+    runCommand(in, "users");
+    CHECK(in.getSelected() == BOB);
+    CHECK(in.getFocus() == Focus::SIDEBAR);
+}
