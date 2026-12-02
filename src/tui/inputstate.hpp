@@ -11,13 +11,14 @@ enum class Mode
 {
     NORMAL,
     INSERT,
+    COMMAND,
 };
 
 enum class KeyCode
 {
     CHAR, ENTER, ESC, BACKSPACE, DELETE,
     LEFT, RIGHT, HOME, END,
-    CTRL_A, CTRL_C, CTRL_E, CTRL_U,
+    CTRL_A, CTRL_C, CTRL_D, CTRL_E, CTRL_U,
     NONE,
 };
 
@@ -48,6 +49,15 @@ enum class Focus
     CHAT,
 };
 
+struct LineEditor
+{
+    std::string text;
+    size_t cursor = 0;
+
+    bool edit(const Key& key);
+    void clear();
+};
+
 class InputState
 {
 
@@ -60,15 +70,19 @@ public:
     Focus getFocus() const;
     std::optional<PeerId> getSelected() const;
 
+    const LineEditor& getMessage() const;
+    const LineEditor& getCommand() const;
+
 private:
     Mode mode = Mode::NORMAL;
-    std::string text;
-    size_t cursor = 0;
+    LineEditor message;
+    LineEditor command;
     Focus focus = Focus::SIDEBAR;
     std::optional<PeerId> selected;
 
     Action handleNormal(const Key& key, const std::vector<PeerId>& contacts);
     Action handleInsert(const Key& key);
+    Action handleCommand(const Key& key);
 
     void moveSelection(int step, const std::vector<PeerId>& contacts);
 
