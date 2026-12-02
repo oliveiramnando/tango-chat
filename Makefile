@@ -18,8 +18,8 @@ FRONTEND_SRCS = src/frontend/startup.cpp
 FRONTEND_HDRS = src/frontend/startup.hpp
 
 # The full-screen front end's state: what each pane shows (no drawing, so it is unit-tested)
-TUI_SRCS = src/tui/uistate.cpp
-TUI_HDRS = src/tui/uistate.hpp
+TUI_SRCS = src/tui/uistate.cpp src/tui/inputstate.cpp
+TUI_HDRS = src/tui/uistate.hpp src/tui/inputstate.hpp
 
 # The full-screen front end's drawing and main loop (ncurses)
 TANGO_SRCS = src/tui/tango.cpp src/tui/screen.cpp src/tui/view.cpp
