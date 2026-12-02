@@ -601,3 +601,262 @@ TEST_CASE("command: selection and focus are untouched by commands")
     CHECK(in.getSelected() == BOB);
     CHECK(in.getFocus() == Focus::SIDEBAR);
 }
+
+// ---------- scrolling ----------
+
+namespace
+{
+const int PAGE = 20;   // rows in the message pane
+
+// presses one key with the contacts and a 20-row pane
+Action scrollPress(InputState& in, const Key& k, int pageRows = PAGE)
+{
+    return in.handle(k, THREE, pageRows);
+}
+
+// a state with the chat focused, at the bottom
+InputState chatFocused()
+{
+    InputState in;
+    press(in, 'l');
+    return in;
+}
+}
+
+TEST_CASE("scroll: starts at the bottom")
+{
+    InputState in;
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: with the chat focused, k goes up a row and j comes back down")
+{
+    InputState in = chatFocused();
+    scrollPress(in, letter('k'));
+    scrollPress(in, letter('k'));
+    scrollPress(in, letter('k'));
+    CHECK(in.getScroll() == 3);
+    scrollPress(in, letter('j'));
+    CHECK(in.getScroll() == 2);
+    CHECK_FALSE(in.getSelected());               // the selection didn't move
+}
+
+TEST_CASE("scroll: j at the bottom stays at the bottom")
+{
+    InputState in = chatFocused();
+    scrollPress(in, letter('j'));
+    scrollPress(in, letter('j'));
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: with the sidebar focused, j and k move the selection, not the view")
+{
+    InputState in;
+    scrollPress(in, letter('j'));
+    scrollPress(in, letter('j'));
+    scrollPress(in, letter('k'));
+    CHECK(in.getScroll() == 0);
+    CHECK(in.getSelected() == ALICE);
+}
+
+TEST_CASE("scroll: Ctrl+U and Ctrl+D move half a page")
+{
+    InputState in = chatFocused();
+    scrollPress(in, key(KeyCode::CTRL_U));
+    CHECK(in.getScroll() == 10);
+    scrollPress(in, key(KeyCode::CTRL_U));
+    CHECK(in.getScroll() == 20);
+    scrollPress(in, key(KeyCode::CTRL_D));
+    CHECK(in.getScroll() == 10);
+    scrollPress(in, key(KeyCode::CTRL_D));
+    scrollPress(in, key(KeyCode::CTRL_D));
+    CHECK(in.getScroll() == 0);                  // never below the bottom
+}
+
+TEST_CASE("scroll: half a page is at least one row")
+{
+    InputState in = chatFocused();
+    scrollPress(in, key(KeyCode::CTRL_U), 1);
+    CHECK(in.getScroll() == 1);
+    scrollPress(in, key(KeyCode::CTRL_U), 0);
+    CHECK(in.getScroll() == 2);
+    scrollPress(in, key(KeyCode::CTRL_U), 7);    // 7 / 2 rounds down
+    CHECK(in.getScroll() == 5);
+}
+
+TEST_CASE("scroll: Ctrl+U and Ctrl+D do nothing with the sidebar focused")
+{
+    InputState in;
+    scrollPress(in, key(KeyCode::CTRL_U));
+    scrollPress(in, key(KeyCode::CTRL_U));
+    CHECK(in.getScroll() == 0);
+
+    press(in, 'l');
+    scrollPress(in, key(KeyCode::CTRL_U));
+    press(in, 'h');
+    scrollPress(in, key(KeyCode::CTRL_D));
+    CHECK(in.getScroll() == 10);                 // the chat keeps its place while you're in the sidebar
+}
+
+TEST_CASE("scroll: gg goes to the top, G back to the bottom")
+{
+    InputState in = chatFocused();
+    scrollPress(in, letter('g'));
+    CHECK(in.getScroll() == 0);                  // one g waits for the second
+    scrollPress(in, letter('g'));
+    CHECK(in.getScroll() > 1000000);             // the top: the drawing clamps it to what the pane has
+    scrollPress(in, letter('G'));
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: going further up from the top never overflows")
+{
+    InputState in = chatFocused();
+    scrollPress(in, letter('g'));
+    scrollPress(in, letter('g'));
+    const int top = in.getScroll();
+    scrollPress(in, letter('k'));
+    scrollPress(in, key(KeyCode::CTRL_U));
+    scrollPress(in, letter('g'));
+    scrollPress(in, letter('g'));
+    CHECK(in.getScroll() == top);
+    scrollPress(in, letter('j'));
+    CHECK(in.getScroll() == top - 1);            // and j still comes down from there
+}
+
+TEST_CASE("scroll: g followed by any other key is forgotten")
+{
+    InputState in = chatFocused();
+    scrollPress(in, letter('g'));
+    scrollPress(in, letter('k'));                // g, k: just k
+    scrollPress(in, letter('g'));
+    CHECK(in.getScroll() == 1);
+
+    scrollPress(in, key(KeyCode::CTRL_U));       // g, Ctrl+U: just Ctrl+U
+    scrollPress(in, letter('g'));
+    CHECK(in.getScroll() == 11);
+
+    scrollPress(in, letter('x'));                // g, x, g: still waiting for a second g
+    scrollPress(in, letter('g'));
+    CHECK(in.getScroll() == 11);
+    scrollPress(in, letter('g'));
+    CHECK(in.getScroll() > 1000000);
+}
+
+TEST_CASE("scroll: g before a trip to INSERT or COMMAND is forgotten")
+{
+    InputState in = chatFocused();
+    scrollPress(in, letter('g'));
+    scrollPress(in, letter('i'));
+    scrollPress(in, key(KeyCode::ESC));
+    scrollPress(in, letter('g'));
+    CHECK(in.getScroll() == 0);
+
+    scrollPress(in, letter(':'));
+    scrollPress(in, key(KeyCode::ESC));
+    scrollPress(in, letter('g'));
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: in the sidebar gg selects the first contact and G the last")
+{
+    InputState in;
+    scrollPress(in, letter('G'));
+    CHECK(in.getSelected() == ALICE);            // nothing selected yet: the first, like j
+    scrollPress(in, letter('G'));
+    CHECK(in.getSelected() == CAROL);
+    scrollPress(in, letter('g'));
+    scrollPress(in, letter('g'));
+    CHECK(in.getSelected() == ALICE);
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: sending a message goes back to the bottom; Esc doesn't")
+{
+    InputState in = chatFocused();
+    scrollPress(in, key(KeyCode::CTRL_U));
+    scrollPress(in, letter('i'));
+    typeText(in, "hi");
+    scrollPress(in, key(KeyCode::ESC));
+    CHECK(in.getScroll() == 10);                 // just leaving INSERT keeps the place
+
+    scrollPress(in, letter('i'));
+    scrollPress(in, key(KeyCode::ENTER));
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: in INSERT mode j, k and Ctrl+U edit the line, not the view")
+{
+    InputState in = chatFocused();
+    scrollPress(in, letter('i'));
+    scrollPress(in, letter('k'));
+    scrollPress(in, letter('j'));
+    CHECK(in.getText() == "kj");
+    scrollPress(in, key(KeyCode::CTRL_U));
+    CHECK(in.getText().empty());
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: in COMMAND mode k and Ctrl+U don't scroll")
+{
+    InputState in = chatFocused();
+    scrollPress(in, letter(':'));
+    scrollPress(in, letter('k'));
+    scrollPress(in, key(KeyCode::CTRL_U));
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: clampScroll only ever lowers the scroll")
+{
+    InputState in = chatFocused();
+    scrollPress(in, key(KeyCode::CTRL_U));
+    in.clampScroll(15);
+    CHECK(in.getScroll() == 10);                 // already below: untouched
+    in.clampScroll(4);
+    CHECK(in.getScroll() == 4);
+    in.clampScroll(0);
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: after clamping at the top, j comes down straight away")
+{
+    InputState in = chatFocused();
+    scrollPress(in, letter('g'));
+    scrollPress(in, letter('g'));
+    in.clampScroll(30);                          // the pane only had 30 rows above
+    scrollPress(in, letter('j'));
+    CHECK(in.getScroll() == 29);
+}
+
+TEST_CASE("scroll: scrollToBottom goes back to the bottom")
+{
+    InputState in = chatFocused();
+    scrollPress(in, key(KeyCode::CTRL_U));
+    in.scrollToBottom();
+    CHECK(in.getScroll() == 0);
+}
+
+TEST_CASE("scroll: random key presses never scroll below the bottom")
+{
+    mt19937 rng(7);
+    const vector<Key> keys = {
+        letter('j'), letter('k'), letter('g'), letter('G'), letter('h'), letter('l'),
+        letter('i'), letter(':'), letter('x'), key(KeyCode::ENTER), key(KeyCode::ESC),
+        key(KeyCode::CTRL_D), key(KeyCode::CTRL_U),
+    };
+
+    for (int round = 0; round < 200; ++round)
+    {
+        InputState in;
+        for (int n = 0; n < 200; ++n)
+        {
+            const Key k = keys[rng() % keys.size()];
+            in.handle(k, THREE, static_cast<int>(rng() % 50));
+            REQUIRE(in.getScroll() >= 0);
+            if (rng() % 10 == 0)
+            {
+                in.clampScroll(static_cast<int>(rng() % 100));   // like a redraw
+            }
+        }
+    }
+}
