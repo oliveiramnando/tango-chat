@@ -62,13 +62,17 @@ class InputState
 {
 
 public:
-    Action handle(const Key& key, const std::vector<PeerId>& contacts = {});
+    Action handle(const Key& key, const std::vector<PeerId>& contacts = {}, int pageRows = 1);
     
     Mode getMode() const;
     const std::string& getText() const;
     size_t getCursor() const;
     Focus getFocus() const;
     std::optional<PeerId> getSelected() const;
+    int getScroll() const;
+
+    void clampScroll(int max);
+    void scrollToBottom();
 
     const LineEditor& getMessage() const;
     const LineEditor& getCommand() const;
@@ -79,13 +83,16 @@ private:
     LineEditor command;
     Focus focus = Focus::SIDEBAR;
     std::optional<PeerId> selected;
+    int scroll = 0;
+    bool pendingG = false;
 
-    Action handleNormal(const Key& key, const std::vector<PeerId>& contacts);
+    Action handleNormal(const Key& key, const std::vector<PeerId>& contacts, int pageRows);
     Action handleInsert(const Key& key);
     Action handleCommand(const Key& key);
 
     void moveSelection(int step, const std::vector<PeerId>& contacts);
-
+    void scrollUp(int rows);
+    void scrollDown(int rows);
 };
 
 #endif
