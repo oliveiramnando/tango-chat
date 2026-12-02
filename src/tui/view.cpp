@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cwchar>
 #include <vector>
+#include <cstring>
 
 namespace
 {
@@ -272,15 +273,18 @@ void drawHeader(WINDOW* win, const ChatCore& core, const UiState& ui)
     wattrset(win, A_NORMAL);
 }
 
-void drawMessages(WINDOW* win, const UiState& ui)
+int drawMessages(WINDOW* win, const UiState& ui, int scroll)
 {
     int h, w;
     getmaxyx(win, h, w);
 
-    // the newest rows that fit, collected from the bottom up
+    // enough rows for the window plus the ones scrolled off below it
+    const size_t wanted = static_cast<size_t>(h) + static_cast<size_t>(scroll);
+
+    // the newest rows first
     std::vector<Row> rows;
     const std::vector<Line>& pane = ui.getPane();
-    for (auto it = pane.rbegin(); it != pane.rend() && static_cast<int>(rows.size()) < h; ++it)
+    for (auto it = pane.rbegin(); it != pane.rend() && rows.size() < wanted; ++it)
     {
         std::string full = it->text;
         if (it->kind == UiEventKind::MESSAGE || it->kind == UiEventKind::SENT)
@@ -293,18 +297,22 @@ void drawMessages(WINDOW* win, const UiState& ui)
         }
 
         const std::vector<std::string> pieces = wrap(full, w);
-        for (size_t k = pieces.size(); k-- > 0 && static_cast<int>(rows.size()) < h; )
+        for (size_t k = pieces.size(); k-- > 0 && rows.size() < wanted; )
         {
             rows.push_back({&*it, pieces[k], k == 0});
         }
     }
 
-    // draw them top-down: rows[0] is the newest, so it goes lowest; with fewer rows than the window, start at the top.
-    const int used = static_cast<int>(rows.size());
-    for (int r = 0; r < used; ++r)
+    // never scroll further up than the pane has rows
+    const int total = static_cast<int>(rows.size());
+    const int maxScroll = total > h ? total - h : 0;
+    const int used = scroll < maxScroll ? scroll : maxScroll;
+
+    const int shown = std::min(h, total - used);
+    for (int r = 0; r < shown; ++r)
     {
-        const Row& row = rows[r];
-        const int y = used - 1 - r;
+        const Row& row = rows[used + r];
+        const int y = shown - 1 - r;
 
         const bool chat = row.line->kind == UiEventKind::MESSAGE || row.line->kind == UiEventKind::SENT;
         const attr_t textAttr = chat ? A_NORMAL : attrFor(row.line->kind);
@@ -324,7 +332,20 @@ void drawMessages(WINDOW* win, const UiState& ui)
             mvwaddstr(win, y, 0, row.text.c_str());
         }
     }
+
+    if (used > 0)
+    {
+        const char* more = " more below: G ";
+        const int len = static_cast<int>(std::strlen(more));
+        if (len < w)
+        {
+            wattrset(win, A_REVERSE | A_BOLD);
+            mvwaddstr(win, h - 1, w - len, more);
+        }
+    }
+
     wattrset(win, A_NORMAL);
+    return used;
 }
 
 void drawInput(WINDOW* win, const InputState& input, const ChatCore& core)
