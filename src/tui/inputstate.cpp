@@ -1,6 +1,7 @@
 #include "inputstate.hpp"
 
 #include <algorithm>
+#include <climits>
 
 bool LineEditor::edit(const Key& key)
 {
@@ -71,12 +72,12 @@ void LineEditor::clear()
     cursor = 0;
 }
 
-Action InputState::handle(const Key& key, const std::vector<PeerId>& contacts)
+Action InputState::handle(const Key& key, const std::vector<PeerId>& contacts, int pageRows)
 {
     switch (getMode())
     {
         case Mode::NORMAL:
-            return handleNormal(key, contacts);
+            return handleNormal(key, contacts, pageRows);
         case Mode::INSERT:
             return handleInsert(key);
         case Mode::COMMAND:
@@ -120,11 +121,32 @@ const LineEditor& InputState::getCommand() const
     return command;
 }
 
+int InputState::getScroll() const
+{
+    return scroll;
+}
 
-Action InputState::handleNormal(const Key& key,  const std::vector<PeerId>& contacts)
+void InputState::clampScroll(int max)
+{
+    if (scroll > max)
+    {
+        scroll = max;
+    }
+}
+
+void InputState::scrollToBottom()
+{
+    scroll = 0;
+}
+
+
+Action InputState::handleNormal(const Key& key,  const std::vector<PeerId>& contacts, int pageRows)
 {
     Action act{};
 
+    const int half = pageRows / 2 > 0 ? pageRows / 2 : 1;
+    const bool afterG = pendingG;
+    pendingG = false;
     switch (key.code)
     {
         case KeyCode::CHAR:
@@ -148,11 +170,43 @@ Action InputState::handleNormal(const Key& key,  const std::vector<PeerId>& cont
                     {
                         moveSelection(+1, contacts);
                     }
+                    else
+                    {
+                        scrollDown(1);
+                    }
                     break;
                 case 'k':
                     if (focus == Focus::SIDEBAR)
                     {
                         moveSelection(-1, contacts);
+                    }
+                    else
+                    {
+                        scrollUp(1);
+                    }
+                    break;
+                case 'g':
+                    if (!afterG)
+                    {
+                        pendingG = true; 
+                    }
+                    else if (focus == Focus::SIDEBAR)
+                    {
+                        moveSelection(-1000000, contacts); 
+                    }
+                    else
+                    {
+                        scrollUp(INT_MAX);
+                    }
+                    break;
+                case 'G':
+                    if (focus == Focus::SIDEBAR)
+                    {
+                        moveSelection(+1000000, contacts);
+                    }
+                    else
+                    {
+                        scrollToBottom();
                     }
                     break;
                 default:
@@ -170,6 +224,18 @@ Action InputState::handleNormal(const Key& key,  const std::vector<PeerId>& cont
         }
         case KeyCode::CTRL_C:
             act.kind = ActionKind::QUIT;
+            return act;
+        case KeyCode::CTRL_D:
+            if (focus == Focus::CHAT)
+            {
+                scrollDown(half);
+            }
+            return act;
+        case KeyCode::CTRL_U:
+            if (focus == Focus::CHAT)
+            {
+                scrollUp(half);
+            }
             return act;
         default:
             return act;
@@ -193,6 +259,7 @@ Action InputState::handleInsert(const Key& key)
             act.kind = ActionKind::SUBMIT;
             act.line = message.text;
             message.clear();
+            scroll = 0;
             return act;
         default:
             message.edit(key);
@@ -281,4 +348,26 @@ void InputState::moveSelection(int step, const std::vector<PeerId>& contacts)
 
     selected = contacts[static_cast<size_t>(index)];
 }
+
+void InputState::scrollUp(int rows)
+{
+    if (scroll > INT_MAX - rows)
+    {
+        scroll = INT_MAX;
+    }
+    else
+    {
+        scroll += rows;
+    }
+}
+
+void InputState::scrollDown(int rows)
+{
+    scroll -= rows;
+    if (scroll < 0)
+    {
+        scroll = 0;
+    }
+}
+
 
