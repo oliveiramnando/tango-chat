@@ -87,6 +87,28 @@ std::vector<std::string> wrap(const std::string& text, int width)
     return rows;
 }
 
+bool drawEditLine(WINDOW* win, const LineEditor& line)
+{
+    const int w = getmaxx(win);
+    const int startCol = getcurx(win);
+    const int room = w - startCol - 1;
+    if (room <= 0)
+    {
+        return false;
+    }
+
+    size_t start = 0;
+    if (line.cursor > static_cast<size_t>(room))
+    {
+        start = line.cursor - room;
+    }
+    const std::string visible = line.text.substr(start, room);
+    waddstr(win, visible.c_str());
+
+    wmove(win, 0, startCol + static_cast<int>(line.cursor - start));
+    return true;
+}
+
 // one screen row of a pane line
 struct Row
 {
@@ -152,7 +174,7 @@ void drawSidebar(WINDOW* win, const ChatCore& core, const UiState& ui, const Inp
         std::string text = pointed ? ">" : " ";
         text += c.online ? "* " : "  ";
         const int roomForName = width - 3 - static_cast<int>(suffix.size());
-        
+
         text += c.name.substr(0, roomForName > 0 ? roomForName : 0);
         text += suffix;
         text.resize(width, ' ');
@@ -307,14 +329,39 @@ void drawMessages(WINDOW* win, const UiState& ui)
 
 void drawInput(WINDOW* win, const InputState& input, const ChatCore& core)
 {
-    const int w = getmaxx(win);
+    const Mode mode = input.getMode();
 
-    const bool inserting = input.getMode() == Mode::INSERT;
-
-    wattrset(win, inserting ? (COLOR_PAIR(PAIR_YOU) | A_REVERSE | A_BOLD) : (A_REVERSE | A_BOLD));
-    mvwaddstr(win, 0, 0, inserting ? " INSERT " : " NORMAL ");
+    // the mode badge: white NORMAL, green INSERT, yellow COMMAND
+    attr_t badge = A_REVERSE | A_BOLD;
+    const char* label = " NORMAL ";
+    switch (mode)
+    {
+        case Mode::NORMAL:
+            break;
+        case Mode::INSERT:
+            badge |= COLOR_PAIR(PAIR_YOU);
+            label = " INSERT ";
+            break;
+        case Mode::COMMAND:
+            badge |= COLOR_PAIR(PAIR_NOTICE);
+            label = " COMMAND ";
+            break;
+    }
+    wattrset(win, badge);
+    mvwaddstr(win, 0, 0, label);
     wattrset(win, A_NORMAL);
     waddch(win, ' ');
+
+    // COMMAND mode: ':' and the command being typed, instead of the prompt
+    if (mode == Mode::COMMAND)
+    {
+        wattrset(win, A_BOLD);
+        waddch(win, ':');
+        wattrset(win, A_NORMAL);
+        const bool fits = drawEditLine(win, input.getCommand());
+        curs_set(fits ? 1 : 0);
+        return;
+    }
 
     // the prompt: "you > " or "you -> bob > "
     std::string target;
@@ -339,31 +386,14 @@ void drawInput(WINDOW* win, const InputState& input, const ChatCore& core)
     {
         waddstr(win, " -> ");
         wattrset(win, COLOR_PAIR(PAIR_THEM) | A_BOLD);
-        waddnstr(win, target.c_str(), w / 3);       // a long name can't push the text off screen
+        waddnstr(win, target.c_str(), getmaxx(win) / 3);   // a long name can't push the text off screen
         wattrset(win, A_NORMAL);
     }
     waddstr(win, " > ");
 
-    // the text, scrolled sideways so the cursor is always visible
-    const int promptCols = getcurx(win);
-    const int room = w - promptCols - 1; // keep the last column for the cursor
-    if (room <= 0)
-    {
-        curs_set(0);
-        return;
-    }
-
-    size_t start = 0;
-    if (input.getCursor() > static_cast<size_t>(room))
-    {
-        start = input.getCursor() - room;
-    }
-    const std::string visible = input.getText().substr(start, room);
-    waddstr(win, visible.c_str());
-
-    // leave the terminal's cursor where the next character goes
-    wmove(win, 0, promptCols + static_cast<int>(input.getCursor() - start));
-    curs_set(inserting ? 1 : 0);
+    // the message, with a cursor only while typing it
+    const bool fits = drawEditLine(win, input.getMessage());
+    curs_set(fits && mode == Mode::INSERT ? 1 : 0);
 }
 
 Key toKey(int ch)
@@ -399,6 +429,10 @@ Key toKey(int ch)
 
         case KEY_END:
             return Key{KeyCode::END};
+
+        case 4:
+            return Key{KeyCode::CTRL_D};
+
         case 5:
             return Key{KeyCode::CTRL_E};
 
