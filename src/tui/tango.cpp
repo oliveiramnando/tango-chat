@@ -40,7 +40,7 @@ struct App
     Screen& screen;
     InputState input;
     int pollError = 0;   // errno from a failed poll(), kept for the exit message
-    std::optional<PeerId> lastShown;
+    std::optional<PeerId> lastShown{};
 };
 
 bool applyEffects(App& app, const Effects& e)
