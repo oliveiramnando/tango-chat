@@ -98,11 +98,13 @@ struct Row
 }
 
 
-void drawSidebar(WINDOW* win, const ChatCore& core, const UiState& ui)
+void drawSidebar(WINDOW* win, const ChatCore& core, const UiState& ui, const InputState& input)
 {
     int h, w;
     getmaxyx(win, h, w);
     const int width = w - 1; // the last column is the border
+
+    const bool focused = input.getFocus() == Focus::SIDEBAR;
 
     // border on the right
     wattrset(win, COLOR_PAIR(PAIR_BORDER));
@@ -110,8 +112,8 @@ void drawSidebar(WINDOW* win, const ChatCore& core, const UiState& ui)
     wattrset(win, A_NORMAL);
 
     // title
-    wattrset(win, A_BOLD);
-    mvwaddnstr(win, 0, 1, "Contacts", width - 1);
+    wattrset(win, focused ? (A_BOLD | A_REVERSE) : A_BOLD);
+    mvwaddnstr(win, 0, 1, " Contacts ", width - 1);
     wattrset(win, A_NORMAL);
 
     const std::vector<ContactStatus> list = core.contactList(); // sorted by name
@@ -145,9 +147,12 @@ void drawSidebar(WINDOW* win, const ChatCore& core, const UiState& ui)
             suffix = " ...";
         }
 
-        // "* name suffix", cut to fit and padded to the full width, so a highlight covers the whole row
-        std::string text = c.online ? "* " : "  ";
-        const int roomForName = width - 2 - static_cast<int>(suffix.size());
+        // "> * name suffix": the pointer (only while focused), the online mark, then the name, cut to fit and padded to the full width, so a highlight covers the whole row
+        const bool pointed = focused && input.getSelected() == c.id;
+        std::string text = pointed ? ">" : " ";
+        text += c.online ? "* " : "  ";
+        const int roomForName = width - 3 - static_cast<int>(suffix.size());
+        
         text += c.name.substr(0, roomForName > 0 ? roomForName : 0);
         text += suffix;
         text.resize(width, ' ');
