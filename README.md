@@ -1,7 +1,7 @@
 # Tango
 ![CI](https://github.com/oliveiramnando/tango-chat/actions/workflows/ci.yml/badge.svg)
 
-A terminal-based, end-to-end encrypted TCP chat application written in **C++20**, with a full-screen interface (`tango`) and a simple line-based client. Clients log in to a multithreaded relay server with a long-term **Ed25519** identity key, save the people they trust as contacts, and open private one-to-one conversations with them. Each conversation uses its own ephemeral **X25519** key exchange, signed with both users' identity keys, and **XChaCha20-Poly1305** authenticated encryption via [libsodium](https://doc.libsodium.org/).
+A terminal-based, end-to-end encrypted TCP chat application written in **C++20**, with a full-screen interface driven by vim-style keys (`tango`) and a simple line-based client. Clients log in to a multithreaded relay server with a long-term **Ed25519** identity key, save the people they trust as contacts, and open private one-to-one conversations with them. Each conversation uses its own ephemeral **X25519** key exchange, signed with both users' identity keys, and **XChaCha20-Poly1305** authenticated encryption via [libsodium](https://doc.libsodium.org/).
 
 The server authenticates users and routes frames, but it never holds conversation keys and cannot read chat content. Because every handshake is signed and conversations are only possible with saved contacts, the server also cannot swap in its own keys or pass off another identity as one of your contacts.
 
@@ -27,8 +27,9 @@ The server authenticates users and routes frames, but it never holds conversatio
 - **Input validation:** Frame lengths, message types, IDs, public-key sizes, signatures, ciphertext sizes, profile and contact names, command arguments and contacts-file lines are checked before use. Malformed or unauthenticated data is rejected without crashing.
 - **Load generator:** `loadgen` drives the server with hundreds of headless clients doing real logins, handshakes and encrypted messages, and reports correctness (lost, reordered and misdelivered messages), throughput, latency percentiles and fairness. Modes for paced load, many-to-one traffic, constant reconnects and clients that stop reading reproduced several concurrency bugs, which are now fixed. Results are in [`docs/benchmarks.md`](docs/benchmarks.md).
 - **Testable client core:** All of the client's logic (commands, handshakes, sending and receiving messages, presence) lives in a core that does no I/O: it takes received frames and typed lines and returns the frames to send and the events to show. Both clients are thin front ends around it, so the logic is tested without a network or a terminal; the full-screen interface was added without changing it.
-- **Tests and CI:** [doctest](https://github.com/doctest/doctest) unit tests for framing, cryptography, the handshake rules, the client core, the full-screen interface's state, contacts and input parsing, plus integration tests that start the real server and talk to it over TCP. All tests run with AddressSanitizer and UndefinedBehaviorSanitizer, on Ubuntu and macOS, on every push through GitHub Actions.
+- **Tests and CI:** [doctest](https://github.com/doctest/doctest) unit tests for framing, cryptography, the handshake rules, the client core, the full-screen interface's state and key handling, contacts and input parsing, plus integration tests that start the real server and talk to it over TCP. All tests run with AddressSanitizer and UndefinedBehaviorSanitizer, on Ubuntu and macOS, on every push through GitHub Actions.
 - **Full-screen interface:** `tango` shows your contacts in a sidebar (online, secured, connecting and unread at a glance), one conversation pane per contact, a header with the session fingerprint, and an input line with cursor editing. Messages from other contacts wait in their own pane instead of interrupting the one you are reading, while security warnings always appear where you are looking. Text is word-wrapped by display width, so accented characters and emoji are never split, and the layout follows terminal resizes.
+- **Vim-style keys:** `tango` has NORMAL, INSERT and COMMAND modes, shown by a coloured badge on the input line. In NORMAL mode, `h` and `l` move between the sidebar and the chat, `j` and `k` pick a contact or scroll the conversation, `gg` and `G` jump to the top or bottom, `Ctrl+U` and `Ctrl+D` scroll half a page, and Enter opens the selected contact. `i` starts typing a message, Esc stops, and `:` runs a command (`:chat bob`, `:q`).
 - **Line-based client:** `client` prints the same conversation as plain coloured lines, with live line editing and a prompt that shows who you are talking to (`you -> bob >`). It is handy over slow connections and for scripting.
 - **Single-threaded clients:** Both clients run one `poll()` loop that waits on the keyboard and the server at once, so there are no locks in the client, pasted text is handled in batches, and terminal settings are restored on every exit path.
 - **Configurable host, port and profile:** Set from the command line, defaulting to `127.0.0.1:8080` and the `default` profile.
@@ -104,6 +105,7 @@ This builds the server, then builds `run_tests` from every `tests/test_*.cpp` fi
 - **Unit tests** cover framing, handshake signing and verification, key derivation, encryption, message numbering (replays, gaps, altered counters and IDs), the contacts file, name and command parsing, and cleaning received text for the terminal.
 - **Handshake tests** check every row of the handshake rules, including crossed offers over hundreds of random key pairs, and that a handshake is rejected if any byte is changed or it is passed off as from or for someone else.
 - **Interface state tests** feed the full-screen client's state model the core's events and check what each pane shows: messages filed under the right person and marked unread, warnings shown wherever you are and also kept in that person's pane, command output where it was typed, switching conversations, and the per-pane line limit. The state model has no drawing code, so it is tested without a terminal.
+- **Key handling tests** press keys on the full-screen client's input model and check the result: switching modes, editing the message and command lines, moving focus and the contact selection (which follows the person when the list changes), opening a chat, turning `:` commands into the same `/` commands, and scrolling (`gg`, `G`, half pages, never below the bottom, back to the bottom after sending). Random key sequences check that the cursor never leaves the line, a chat is never opened with someone outside the list, and the scroll never goes negative. The input model knows nothing about ncurses, so it is tested without a terminal.
 - **Client core tests** feed the core received frames and typed lines and check what it sends and shows: every frame type, every command (with a temporary contacts file), the message size limit, the kind of every message and who each event is about, the contact-list and current-chat queries, and whole conversations between two cores, typed command by command and relayed through a fake server, including both users starting a chat at the same moment.
 - **Integration tests** start `./server` on a free port and connect headless clients to it. They check login, presence, signed offers and replies, private message delivery, rejection of a message delivered twice, rejected logins, offline recipients (`USER_NOT_FOUND`), a user list too long for one frame (300 users), and that malformed frames close only the offending connection while the server keeps running. The server's output during these tests is written to `server_test.log`.
 
@@ -145,11 +147,11 @@ Then, the first time you talk to someone:
 
 1. On startup, the client prints **`Your fingerprint:`**. This is your identity and stays the same as long as you keep your profile.
 2. After **`Logged in.`**, enter a chat name.
-3. Type **`/users`** to see a numbered list of who is online, with their fingerprints.
+3. Type **`/users`** to see a numbered list of who is online, with their fingerprints. In `tango`, type commands with `:` instead (`:users`), or press `i` and type them like a message.
 4. **Compare fingerprints** with the person you want to talk to, in person, by phone or through another trusted channel: their entry in your `/users` list must match the **`Your fingerprint:`** line on their screen.
 5. Save them with **`/add n name`**, where `n` is their number in the list. They do the same for you.
-6. Type **`/chat name`** to start the conversation. The prompt changes to `you -> name >`. The signed key exchange runs automatically; wait for **`Verified secure connection`** (in `tango`, the header then shows **secure** and the session fingerprint).
-7. Type a message and press Enter to send it to the selected contact. In `tango`, messages from your other contacts wait in their own panes and are marked **new** in the sidebar; switch with `/chat name`. In `client`, they appear as they arrive, labeled with the names you saved.
+6. Type **`/chat name`** to start the conversation (in `tango`, you can also pick them in the sidebar with `j`/`k` and press Enter). The prompt changes to `you -> name >`. The signed key exchange runs automatically; wait for **`Verified secure connection`** (in `tango`, the header then shows **secure** and the session fingerprint).
+7. Type a message and press Enter to send it to the selected contact (in `tango`, press `i` first). In `tango`, messages from your other contacts wait in their own panes and are marked **new** in the sidebar; switch to them from the sidebar or with `/chat name`. In `client`, they appear as they arrive, labeled with the names you saved.
 
 From then on, just use `/chat name`. Your contacts are remembered between runs.
 
@@ -162,18 +164,42 @@ If someone who has not added you tries to talk to you, you see a notice with the
 | `/contacts` | List saved contacts with their fingerprints; `*` marks those online |
 | `/chat name` | Start or switch to a conversation with a saved contact |
 | `/remove name` | Delete a contact and end any conversation with them |
-| `q()` or **Ctrl+C** | Leave the chat |
+| `q()` or **Ctrl+C** | Leave the chat (in `tango`, also `:q` or `:quit`) |
 
-Editing keys in `tango`:
+#### Keys in `tango`
+
+`tango` works like vim: keys do different things depending on the **mode**, shown by the badge at the start of the input line. It starts in **NORMAL** mode, with the sidebar focused.
+
+**NORMAL** (white badge): moving around. Letters don't type anything.
 
 | Key | Action |
 | --- | --- |
+| `h` / `l` | Focus the sidebar / the chat |
+| `j` / `k` | Sidebar: select the next / previous contact. Chat: scroll down / up one line |
+| `gg` / `G` | Sidebar: select the first / last contact. Chat: jump to the top / bottom |
+| **Ctrl+U** / **Ctrl+D** | Chat: scroll up / down half a page |
+| **Enter** | Sidebar: open the conversation with the selected contact and focus the chat |
+| `i` | Switch to INSERT mode, to type a message |
+| `:` | Switch to COMMAND mode, to type a command |
+| **Ctrl+C** | Leave the chat |
+
+**INSERT** (green badge): typing a message. Every letter is typed, including `h`, `j`, `k`, `l` and `:`.
+
+| Key | Action |
+| --- | --- |
+| **Enter** | Send the message (or run it, if it starts with `/`), and go back to the newest messages |
+| **Esc** | Back to NORMAL mode; what you typed is kept |
 | **←** / **→** | Move the cursor |
 | **Home** / **End**, or **Ctrl+A** / **Ctrl+E** | Jump to the start or end of the line |
 | **Backspace** / **Delete** | Delete before or under the cursor |
 | **Ctrl+U** | Clear the line |
+| **Ctrl+C** | Leave the chat |
 
-The sidebar marks each contact: `*` online, cyan when the conversation is secured, `...` while connecting, bold with `new` for unread messages, and highlighted for the conversation on screen. With no conversation selected, the main pane shows the console, where command output appears.
+**COMMAND** (yellow badge): the input line shows `:` and the command being typed. Enter runs it as the same `/` command, so `:chat bob` is `/chat bob`, and `:q` or `:quit` leaves. Esc, **Ctrl+C**, or Backspace on an empty line cancel it without running anything; the editing keys work as in INSERT mode, and a half-typed message is kept for when you return to it.
+
+While focused, the sidebar's title is highlighted and `>` points at the selected contact. The selection follows the person, not the row, so it stays on the same contact when others are added or removed. Each contact is also marked: `*` online, cyan when the conversation is secured, `...` while connecting, bold with `new` for unread messages, and highlighted for the conversation on screen. With no conversation selected, the main pane shows the console, where command output appears.
+
+When you scroll up, ` more below: G ` appears in the bottom corner of the conversation. New messages don't pull you back down while you are reading; sending a message or switching to another conversation does.
 
 > Keep the `profiles/` folder private and out of version control. Anyone with a profile's `identity.key` can log in as that user. Deleting a profile's folder creates a new identity the next time it is used, and your contacts will need to add you again.
 
@@ -304,7 +330,8 @@ The client is split into a **core** and a **front end**, so that the logic can b
 - **The line-based front end** (`src/terminal/client.cpp`) runs a single-threaded event loop: `poll()` waits on both the keyboard and the server socket, and whichever is ready is handed to the core. The front end applies the effects (sends the frames and draws the events) and goes back to waiting. With one thread there is nothing to lock, and every way of leaving the loop (quitting, the server closing the connection, a fatal frame) returns to `main`, which wipes the identity key, restores the terminal and closes the socket.
 - **The full-screen front end** (`src/tui/`) uses the same kind of loop, but keeps the screen as a picture of the state instead of printing as things happen:
   - **`UiState`** turns the core's events into what each pane shows: one history per person plus a console, which pane is on screen, unread marks and session fingerprints. Conversation lines go to that person's pane; warnings and notices always go to the pane on screen too, so a security warning is never hidden in a pane you are not reading. It has no drawing code, so it is unit-tested.
-  - **Drawing** (`view.cpp`) reads `UiState` and the core's queries and redraws every window from scratch after each batch of keys or frames, sending the whole screen to the terminal in one update, so it never shows a half-drawn frame.
+  - **`InputState`** turns key presses into **actions**: send this line, open a chat with this contact, or quit. It holds the mode, which part of the screen is focused, the selected contact (kept by ID, so it follows the person), the message and command lines with their cursors, and how far the conversation is scrolled, counted in rows up from the newest message. Keys reach it as its own small `Key` type, and `toKey()` in `view.cpp` is the only code that knows ncurses key codes, so `InputState` is unit-tested too. A `:` command becomes the same `/` line the core already understands, so the core didn't change.
+  - **Drawing** (`view.cpp`) reads `UiState`, `InputState` and the core's queries and redraws every window from scratch after each batch of keys or frames, sending the whole screen to the terminal in one update, so it never shows a half-drawn frame. Only drawing knows how many rows a conversation wraps into, so it limits the scroll to what the pane actually has and hands that back to `InputState`. When the conversation on screen changes, the event loop puts the scroll back at the newest messages.
   - **ncurses** (`screen.cpp`) owns the terminal: the windows, colours, key decoding and the layout, which is rebuilt when the terminal is resized.
 - **Tests drive the core directly:** two cores can hold a whole conversation through a fake relay in memory, with no server, sockets or terminal involved.
 
@@ -415,12 +442,14 @@ tango-chat/
 │   │   ├── startup.cpp     # Command line, profile, identity, contacts, connecting, login; wiping the key on exit
 │   │   └── startup.hpp
 │   ├── tui/                # The full-screen client, tango
-│   │   ├── tango.cpp       # main and the poll() event loop
+│   │   ├── tango.cpp       # main and the poll() event loop; carries out actions, resets the scroll when the chat changes
 │   │   ├── uistate.cpp     # What each pane shows, built from the core's events (no drawing, unit-tested)
 │   │   ├── uistate.hpp
+│   │   ├── inputstate.cpp  # Vim-style modes, focus, contact selection, line editing, scrolling (no ncurses, unit-tested)
+│   │   ├── inputstate.hpp  # InputState, Key, Action, Mode, Focus and LineEditor
 │   │   ├── screen.cpp      # ncurses setup, colours, window layout, resizing
 │   │   ├── screen.hpp
-│   │   ├── view.cpp        # Drawing the sidebar, header, messages and input line; editing keys
+│   │   ├── view.cpp        # Drawing the sidebar, header, messages (scrolled) and input line with its mode badge; ncurses keys to Key
 │   │   └── view.hpp
 │   ├── terminal/
 │   │   └── client.cpp      # Line-based client: poll() event loop, raw-mode input, printing UI events
@@ -437,6 +466,7 @@ tango-chat/
 │   ├── test_handshake.cpp  # Handshake checks and decisions, including crossed offers
 │   ├── test_chatcore.cpp   # The client core: every frame type, every command, whole conversations
 │   ├── test_uistate.cpp    # The full-screen client's state: panes, unread marks, warnings, switching
+│   ├── test_inputstate.cpp # The full-screen client's keys: modes, editing, selection, commands, scrolling
 │   ├── test_contacts.cpp   # Hex IDs, contact rules, saving and loading the contacts file
 │   ├── test_util.cpp       # Name validation, command parsing, terminal sanitizing
 │   └── test_integration.cpp  # Real server over TCP: login, offers and replies, routing, long user lists, malformed frames
@@ -498,11 +528,14 @@ Do not rely on this project to protect sensitive information.
 - [x] Message counters and additional data: replayed, reordered and dropped messages are detected
 - [x] Clean received text before printing it, so messages can't inject terminal control sequences
 - [x] Full-screen terminal UI (`tango`): contacts sidebar, a pane per conversation, unread marks, cursor editing, resizing
-- [ ] Scrolling back through a conversation, and typing non-ASCII characters in `tango`
+- [x] Vim-style keys in `tango`: NORMAL, INSERT and COMMAND modes, picking contacts with `j`/`k`, `:` commands
+- [x] Scrolling back through a conversation in `tango` (`j`/`k`, `Ctrl+U`/`Ctrl+D`, `gg`/`G`)
+- [ ] Start `tango` on terminals ncurses doesn't know (such as `xterm-ghostty` over SSH) instead of exiting
 - [ ] `make install`, standard config and data paths, releases and a Homebrew tap
-- [ ] Group chat
 - [ ] Per-connection outgoing queues or a `poll()`-based server, so one slow client never delays a broadcast
 - [ ] Run the load generator in CI
+- [ ] Typing non-ASCII characters in `tango`
+- [ ] Group chat
 
 ## License
 
