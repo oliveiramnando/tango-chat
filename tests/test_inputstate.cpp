@@ -1,6 +1,7 @@
 #include "doctest.h"
 #include "inputstate.hpp"
 
+#include <algorithm>
 #include <random>
 #include <string>
 #include <vector>
@@ -243,6 +244,190 @@ TEST_CASE("inputstate: random key presses never put the cursor past the text")
         if (a.kind == ActionKind::SUBMIT)
         {
             REQUIRE(in.getText().empty());
+        }
+    }
+}
+
+// =====================================================================
+// focus and selection (step 2)
+// =====================================================================
+
+namespace
+{
+PeerId idOf(unsigned char fill)
+{
+    PeerId id{};
+    id.fill(fill);
+    return id;
+}
+
+const PeerId ALICE = idOf(0xA1);
+const PeerId BOB = idOf(0xB0);
+const PeerId CAROL = idOf(0xC0);
+const PeerId DAVE = idOf(0xD0);
+const vector<PeerId> THREE = {ALICE, BOB, CAROL};   // in sidebar order
+
+Action press(InputState& in, char ch, const vector<PeerId>& contacts = THREE)
+{
+    return in.handle(letter(ch), contacts);
+}
+}
+
+TEST_CASE("selection: starts with the sidebar focused and nothing selected")
+{
+    InputState in;
+    CHECK(in.getFocus() == Focus::SIDEBAR);
+    CHECK_FALSE(in.getSelected().has_value());
+}
+
+TEST_CASE("selection: the first j or k selects the first contact")
+{
+    InputState down;
+    press(down, 'j');
+    CHECK(down.getSelected() == ALICE);
+
+    InputState up;
+    press(up, 'k');
+    CHECK(up.getSelected() == ALICE);
+}
+
+TEST_CASE("selection: j and k move one contact, and stop at both ends")
+{
+    InputState in;
+    press(in, 'j');                          // alice
+    press(in, 'j');
+    CHECK(in.getSelected() == BOB);
+    press(in, 'j');
+    CHECK(in.getSelected() == CAROL);
+    press(in, 'j');                          // already the last
+    CHECK(in.getSelected() == CAROL);
+
+    press(in, 'k');
+    CHECK(in.getSelected() == BOB);
+    press(in, 'k');
+    press(in, 'k');                          // already the first
+    CHECK(in.getSelected() == ALICE);
+}
+
+TEST_CASE("selection: it follows the person, not the row, when the list changes")
+{
+    InputState in;
+    press(in, 'j');
+    press(in, 'j');
+    REQUIRE(in.getSelected() == BOB);
+
+    // a new contact sorts in above bob: bob moves down a row, the selection stays on bob
+    const vector<PeerId> withAaron = {idOf(0xAA), ALICE, BOB, CAROL};
+    press(in, 'j', withAaron);
+    CHECK(in.getSelected() == CAROL);        // one below bob, not one below row 1
+}
+
+TEST_CASE("selection: after the selected contact is removed, j starts again at the first")
+{
+    InputState in;
+    press(in, 'j');
+    press(in, 'j');
+    REQUIRE(in.getSelected() == BOB);
+
+    press(in, 'j', {ALICE, CAROL});          // bob was removed
+    CHECK(in.getSelected() == ALICE);
+}
+
+TEST_CASE("selection: with no contacts, j clears the selection")
+{
+    InputState in;
+    press(in, 'j');
+    REQUIRE(in.getSelected().has_value());
+    press(in, 'j', {});
+    CHECK_FALSE(in.getSelected().has_value());
+}
+
+TEST_CASE("selection: h and l move focus; j and k only move the selection in the sidebar")
+{
+    InputState in;
+    press(in, 'j');
+    press(in, 'l');
+    CHECK(in.getFocus() == Focus::CHAT);
+    press(in, 'j');
+    press(in, 'j');
+    CHECK(in.getSelected() == ALICE);        // unchanged while the chat has focus
+
+    press(in, 'h');
+    CHECK(in.getFocus() == Focus::SIDEBAR);
+    press(in, 'j');
+    CHECK(in.getSelected() == BOB);          // remembered, and moves again
+}
+
+TEST_CASE("selection: Enter on a selected contact opens that chat and focuses it")
+{
+    InputState in;
+    press(in, 'j');
+    press(in, 'j');
+    const Action a = in.handle(key(KeyCode::ENTER), THREE);
+    CHECK(a.kind == ActionKind::OPEN_CHAT);
+    CHECK(a.peer == BOB);
+    CHECK(in.getFocus() == Focus::CHAT);
+    CHECK(in.getMode() == Mode::NORMAL);     // i to start typing
+}
+
+TEST_CASE("selection: Enter opens nothing when it shouldn't")
+{
+    SUBCASE("nothing selected yet")
+    {
+        InputState in;
+        CHECK(in.handle(key(KeyCode::ENTER), THREE).kind == ActionKind::NONE);
+    }
+    SUBCASE("the selected contact was removed")
+    {
+        InputState in;
+        press(in, 'j');                      // alice
+        CHECK(in.handle(key(KeyCode::ENTER), {BOB, CAROL}).kind == ActionKind::NONE);
+        CHECK(in.getFocus() == Focus::SIDEBAR);
+    }
+    SUBCASE("the chat has focus")
+    {
+        InputState in;
+        press(in, 'j');
+        press(in, 'l');
+        CHECK(in.handle(key(KeyCode::ENTER), THREE).kind == ActionKind::NONE);
+    }
+}
+
+TEST_CASE("selection: in INSERT mode h j k l are just letters")
+{
+    InputState in;
+    press(in, 'j');                          // alice
+    press(in, 'i');
+    for (char ch : string("hjkl"))
+    {
+        press(in, ch);
+    }
+    CHECK(in.getText() == "hjkl");
+    CHECK(in.getSelected() == ALICE);
+    CHECK(in.getFocus() == Focus::SIDEBAR);
+}
+
+TEST_CASE("selection: random keys never open a chat with someone outside the list")
+{
+    const vector<Key> keys = {letter('j'), letter('k'), letter('h'), letter('l'), letter('i'),
+                              key(KeyCode::ESC), key(KeyCode::ENTER), letter('x')};
+    const vector<vector<PeerId>> lists = {THREE, {ALICE}, {}, {BOB, DAVE}, {CAROL, ALICE, BOB}};
+    mt19937 rng(777);
+    uniform_int_distribution<size_t> pickKey(0, keys.size() - 1);
+    uniform_int_distribution<size_t> pickList(0, lists.size() - 1);
+
+    InputState in;
+    vector<PeerId> current = THREE;
+    for (int i = 0; i < 20000; ++i)
+    {
+        if (i % 50 == 0)
+        {
+            current = lists[pickList(rng)];  // the contact list changes now and then
+        }
+        const Action a = in.handle(keys[pickKey(rng)], current);
+        if (a.kind == ActionKind::OPEN_CHAT)
+        {
+            REQUIRE(find(current.begin(), current.end(), a.peer) != current.end());
         }
     }
 }
