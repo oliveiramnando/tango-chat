@@ -12,6 +12,7 @@
 #include "chatcore.hpp"
 #include "startup.hpp"
 #include "uistate.hpp"
+#include "inputstate.hpp"
 #include "screen.hpp"
 #include "view.hpp"
 
@@ -35,7 +36,7 @@ struct App
     ChatCore& core;
     UiState& ui;
     Screen& screen;
-    InputLine input;
+    InputState input;
     int pollError = 0;   // errno from a failed poll(), kept for the exit message
 };
 
@@ -105,25 +106,22 @@ bool handleKeys(App& app, Stop& why)
             continue;
         }
 
-        switch (handleKey(ch, app.input))
+        const Action action = app.input.handle(toKey(ch));
+        switch (action.kind)
         {
-            case KeyResult::NONE:
+            case ActionKind::NONE:
                 break;
-            case KeyResult::QUIT:
+            case ActionKind::QUIT:
                 why = Stop::QUIT;
                 return false;
-            case KeyResult::SUBMIT:
-            {
-                const string line = app.input.text;
-                app.input = InputLine{};
-                if (line == "q()")
+            case ActionKind::SUBMIT:
+                if (action.line == "q()")
                 {
                     why = Stop::QUIT;
                     return false;
                 }
-                applyEffects(app, app.core.onInput(line));
+                applyEffects(app, app.core.onInput(action.line));
                 break;
-            }
         }
     }
     return true;
@@ -205,7 +203,7 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    ui.apply(infoLine("Welcome to tango. Type /users to see who's online, /chat name to talk."));
+    ui.apply(infoLine("Let's Tango. Press i to type and Esc to stop. Type /users to see who's online, /chat name to talk."));
     ui.apply(infoLine("Your fingerprint: " + idFingerPrint(setup.id.pk)));
 
     App app{setup.sock, core, ui, screen, {}};
