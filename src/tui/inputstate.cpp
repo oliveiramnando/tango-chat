@@ -1,12 +1,13 @@
 #include "inputstate.hpp"
 
+#include <algorithm>
 
-Action InputState::handle(const Key& key)
+Action InputState::handle(const Key& key, const std::vector<PeerId>& contacts)
 {
     switch (getMode())
     {
         case Mode::NORMAL:
-            return handleNormal(key);
+            return handleNormal(key, contacts);
         case Mode::INSERT:
             return handleInsert(key);
     }
@@ -28,19 +29,60 @@ size_t InputState::getCursor() const
     return cursor;
 }
 
+Focus InputState::getFocus() const
+{
+    return focus;
+}
 
-Action InputState::handleNormal(const Key& key)
+std::optional<PeerId> InputState::getSelected() const
+{
+    return selected;
+}
+
+
+Action InputState::handleNormal(const Key& key,  const std::vector<PeerId>& contacts)
 {
     Action act{};
 
     switch (key.code)
     {
         case KeyCode::CHAR:
-            if (key.ch == 'i')
+            switch (key.ch)
             {
-                mode = Mode::INSERT;
+                case 'i':
+                    mode = Mode::INSERT;
+                    break;
+                case 'h':
+                    focus = Focus::SIDEBAR;
+                    break;
+                case 'l':
+                    focus = Focus::CHAT;
+                    break;
+                case 'j':
+                    if (focus == Focus::SIDEBAR)
+                    {
+                        moveSelection(+1, contacts);
+                    }
+                    break;
+                case 'k':
+                    if (focus == Focus::SIDEBAR)
+                    {
+                        moveSelection(-1, contacts);
+                    }
+                    break;
+                default:
+                    break;
             }
             return act;
+        case KeyCode::ENTER:
+        {
+            if (focus == Focus::SIDEBAR && selected && (std::find(contacts.begin(), contacts.end(), *selected)) != contacts.end())
+            {
+                focus = Focus::CHAT;
+                return Action{ActionKind::OPEN_CHAT, "", *selected};
+            }
+            return act;
+        }
         case KeyCode::CTRL_C:
             act.kind = ActionKind::QUIT;
             return act;
@@ -123,3 +165,10 @@ Action InputState::handleInsert(const Key& key)
     }
     return act;
 }
+
+
+void InputState::moveSelection(int step, const std::vector<PeerId>& contacts)
+{
+
+}
+
