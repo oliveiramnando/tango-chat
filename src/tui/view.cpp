@@ -299,81 +299,7 @@ void drawMessages(WINDOW* win, const UiState& ui)
     wattrset(win, A_NORMAL);
 }
 
-KeyResult handleKey(int ch, InputLine& input)
-{
-    std::string& text = input.text;
-    size_t& cursor = input.cursor;
-
-    switch (ch)
-    {
-        case 3: // Ctrl+C
-            return KeyResult::QUIT;
-
-        case '\n':
-        case '\r':
-        case KEY_ENTER:
-            return KeyResult::SUBMIT;
-
-        case KEY_BACKSPACE: // terminals send one of these three for Backspace
-        case 127:
-        case '\b':
-            if (cursor > 0)
-            {
-                text.erase(cursor - 1, 1);
-                --cursor;
-            }
-            return KeyResult::NONE;
-
-        case KEY_DC: // Delete: the character under the cursor
-            if (cursor < text.size())
-            {
-                text.erase(cursor, 1);
-            }
-            return KeyResult::NONE;
-
-        case KEY_LEFT:
-            if (cursor > 0)
-            {
-                --cursor;
-            }
-            return KeyResult::NONE;
-
-        case KEY_RIGHT:
-            if (cursor < text.size())
-            {
-                ++cursor;
-            }
-            return KeyResult::NONE;
-
-        case KEY_HOME:
-        case 1: // Ctrl+A
-            cursor = 0;
-            return KeyResult::NONE;
-
-        case KEY_END:
-        case 5:   // Ctrl+E
-            cursor = text.size();
-            return KeyResult::NONE;
-
-        case 21: // Ctrl+U: clear the line
-            text.clear();
-            cursor = 0;
-            return KeyResult::NONE;
-
-        default:
-            break;
-    }
-
-    // printable ASCII goes in at the cursor
-    if (ch >= 32 && ch <= 126)
-    {
-        text.insert(cursor, 1, static_cast<char>(ch));
-        ++cursor;
-    }
-    return KeyResult::NONE;
-}
-
-void drawInput(WINDOW* win, const InputLine& input, const ChatCore& core)
+void drawInput(WINDOW* win, const InputState& input, const ChatCore& core)
 {
     const int w = getmaxx(win);
 
@@ -423,4 +349,56 @@ void drawInput(WINDOW* win, const InputLine& input, const ChatCore& core)
 
     // leave the terminal's cursor where the next character goes
     wmove(win, 0, promptCols + static_cast<int>(input.cursor - start));
+}
+
+
+Key toKey(int ch)
+{
+    switch (ch)
+    {
+        case 3:
+            return Key{KeyCode::CTRL_C};
+
+        case '\n':
+        case '\r':
+        case KEY_ENTER:
+            return Key{KeyCode::ENTER};
+
+        case KEY_BACKSPACE:
+        case 127:
+        case '\b':
+            return Key{KeyCode::BACKSPACE};
+
+        case KEY_DC:
+            return Key{KeyCode::DELETE};
+
+        case KEY_LEFT:
+            return Key{KeyCode::LEFT};
+
+        case KEY_RIGHT:
+            return Key{KeyCode::RIGHT};
+
+        case KEY_HOME:
+            return Key{KeyCode::HOME};
+        case 1:
+            return Key{KeyCode::CTRL_A};
+
+        case KEY_END:
+            return Key{KeyCode::END};
+        case 5:
+            return Key{KeyCode::CTRL_E};
+
+        case 21:
+            return Key{KeyCode::CTRL_U};
+        
+        case 27:
+            return Key{KeyCode::ESC};
+
+        default:
+            if (ch >= 32 && ch <= 126)
+            {
+                return Key{KeyCode::CHAR, static_cast<char>(ch)};
+            }
+            return Key{KeyCode::NONE};
+    }
 }
