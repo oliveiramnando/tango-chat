@@ -212,6 +212,7 @@ void drawHeader(WINDOW* win, const ChatCore& core, const UiState& ui)
             else if (c.state == SessionState::READY)
             {
                 status = "secure  " + ui.fingerprintOf(c.id) + " ";
+                shortStatus = "secure ";
                 statusAttr = COLOR_PAIR(PAIR_SECURE);
             }
             else if (c.state == SessionState::OFFERED)
@@ -303,6 +304,13 @@ void drawInput(WINDOW* win, const InputState& input, const ChatCore& core)
 {
     const int w = getmaxx(win);
 
+    const bool inserting = input.getMode() == Mode::INSERT;
+
+    wattrset(win, inserting ? (COLOR_PAIR(PAIR_YOU) | A_REVERSE | A_BOLD) : (A_REVERSE | A_BOLD));
+    mvwaddstr(win, 0, 0, inserting ? " INSERT " : " NORMAL ");
+    wattrset(win, A_NORMAL);
+    waddch(win, ' ');
+
     // the prompt: "you > " or "you -> bob > "
     std::string target;
     const std::optional<PeerId> current = core.currentChat();
@@ -320,7 +328,7 @@ void drawInput(WINDOW* win, const InputState& input, const ChatCore& core)
     }
 
     wattrset(win, COLOR_PAIR(PAIR_YOU) | A_BOLD);
-    mvwaddstr(win, 0, 0, "you");
+    waddstr(win, "you");
     wattrset(win, A_NORMAL);
     if (!target.empty())
     {
@@ -336,21 +344,22 @@ void drawInput(WINDOW* win, const InputState& input, const ChatCore& core)
     const int room = w - promptCols - 1; // keep the last column for the cursor
     if (room <= 0)
     {
+        curs_set(0);
         return;
     }
 
     size_t start = 0;
-    if (input.cursor > static_cast<size_t>(room))
+    if (input.getCursor() > static_cast<size_t>(room))
     {
-        start = input.cursor - room;
+        start = input.getCursor() - room;
     }
-    const std::string visible = input.text.substr(start, room);
+    const std::string visible = input.getText().substr(start, room);
     waddstr(win, visible.c_str());
 
     // leave the terminal's cursor where the next character goes
-    wmove(win, 0, promptCols + static_cast<int>(input.cursor - start));
+    wmove(win, 0, promptCols + static_cast<int>(input.getCursor() - start));
+    curs_set(inserting ? 1 : 0);
 }
-
 
 Key toKey(int ch)
 {
