@@ -220,7 +220,7 @@ int main(int argc, char* argv[])
         return 1;
     }
 
-    ui.apply(infoLine("Let's Tango. Press i to type and Esc to stop. Type /users to see who's online, /chat name to talk."));
+    ui.apply(infoLine("Let's Tango. j/k to pick a contact, Enter to open, i to type, Esc to stop, : for commands (:q to quit)."));
     ui.apply(infoLine("Your fingerprint: " + idFingerPrint(setup.id.pk)));
 
     App app{setup.sock, core, ui, screen, {}};
