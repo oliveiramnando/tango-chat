@@ -169,6 +169,32 @@ Action InputState::handleInsert(const Key& key)
 
 void InputState::moveSelection(int step, const std::vector<PeerId>& contacts)
 {
+    if (contacts.empty())
+    {
+        selected.reset();
+        return;
+    }
 
+    auto it = selected ? std::find(contacts.begin(), contacts.end(), *selected) : contacts.end();
+    if (it == contacts.end())
+    {
+        selected = contacts.front();
+        return;
+    }
+
+    long index = it - contacts.begin();
+    index += step;
+
+    const long last = static_cast<long>(contacts.size()) - 1;
+    if (index < 0)
+    {
+        index = 0;
+    }
+    if (index > last)
+    {
+        index = last;
+    }
+
+    selected = contacts[static_cast<size_t>(index)];
 }
 
