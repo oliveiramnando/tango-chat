@@ -5,6 +5,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <optional>
 
 #include <poll.h>
 #include <unistd.h>
@@ -39,6 +40,7 @@ struct App
     Screen& screen;
     InputState input;
     int pollError = 0;   // errno from a failed poll(), kept for the exit message
+    std::optional<PeerId> lastShown;
 };
 
 bool applyEffects(App& app, const Effects& e)
@@ -62,6 +64,12 @@ void redraw(App& app)
         return;
     }
 
+    if (app.ui.shownPeer() != app.lastShown)
+    {
+        app.input.scrollToBottom();
+        app.lastShown = app.ui.shownPeer();
+    }
+
     werase(s.sidebar);
     werase(s.header);
     werase(s.messages);
@@ -69,7 +77,8 @@ void redraw(App& app)
 
     drawSidebar(s.sidebar, app.core, app.ui, app.input);
     drawHeader(s.header, app.core, app.ui);
-    drawMessages(s.messages, app.ui);
+    const int used = drawMessages(s.messages, app.ui, app.input.getScroll());
+    app.input.clampScroll(used);
     drawInput(s.input, app.input, app.core);
 
     wnoutrefresh(s.sidebar);
@@ -113,7 +122,8 @@ bool handleKeys(App& app, Stop& why)
             order.push_back(c.id);
         }
 
-        const Action action = app.input.handle(toKey(ch), order);
+        const int pageRows = app.screen.messages ? getmaxy(app.screen.messages) : 1;
+        const Action action = app.input.handle(toKey(ch), order, pageRows);
         switch (action.kind)
         {
             case ActionKind::NONE:
