@@ -3,6 +3,7 @@
 #include <cstring>
 #include <string>
 #include <algorithm>
+#include <chrono>
 
 #include "util.hpp"
 #include "net.hpp"
@@ -10,6 +11,11 @@
 
 using namespace std;
 
+uint64_t systemClockMs()
+{
+    const auto sinceEpoch = chrono::system_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(chrono::duration_cast<chrono::milliseconds>(sinceEpoch).count());
+}
 
 Effects ChatCore::onFrame(MsgType type, const std::string& body)
 {
@@ -281,6 +287,11 @@ void ChatCore::onHandshake(const string& body, Effects& out)
         return;
     }
 
+    if (h.kind == HandshakeType::OFFER && !offerIsFresh(sender, h, out))
+    {
+        return;
+    }
+
     Session& s = sessions[sender];
     switch (decideHandshake(s, h))
     {
@@ -465,26 +476,7 @@ bool ChatCore::makeResendOffer(const PeerId& peer, const Session& s, Effects& ou
     {
         return false;
     }
-
-    unsigned char sig[crypto_sign_BYTES];
-    if (!signOffer(me, peer.data(), s.pk, sig))
-    {
-        return false;
-    }
-
-    vector<unsigned char> handshakePayload{static_cast<unsigned char>(HandshakeType::OFFER)};   // [type]
-    handshakePayload.insert(handshakePayload.end(), s.pk, s.pk + crypto_kx_PUBLICKEYBYTES);     // [type][key]
-    handshakePayload.insert(handshakePayload.end(), sig, sig + crypto_sign_BYTES);              // [type][key][sig]
-
-    vector<unsigned char> body = buildBody(peer, handshakePayload);
-
-    OutgoingFrame resend{};
-    resend.type = MsgType::HANDSHAKE;
-    resend.body = body;
-
-    out.frames.push_back(resend);
-
-    return true;
+    return addOfferFrame(peer, s, out);
 }
 
 bool ChatCore::makeOffer(const PeerId& peer, Session& s, Effects& out)
@@ -493,29 +485,78 @@ bool ChatCore::makeOffer(const PeerId& peer, Session& s, Effects& out)
     s.isInitiator = amInitiator(peer);
     makeKeyPair(s);
 
-    unsigned char sig[crypto_sign_BYTES];
-    if (!signOffer(me, peer.data(), s.pk, sig))
+    if(!addOfferFrame(peer, s, out))
     {
         return false;
     }
-
-    vector<unsigned char> handshakePayload{static_cast<unsigned char>(HandshakeType::OFFER)};   // [Type]
-    handshakePayload.insert(handshakePayload.end(), s.pk, s.pk + crypto_kx_PUBLICKEYBYTES);     // [Type][Key]
-    handshakePayload.insert(handshakePayload.end(), sig, sig + crypto_sign_BYTES);              // [Type][key][sig]
-
-    vector<unsigned char> body = buildBody(peer, handshakePayload);
-
-    OutgoingFrame offer{};
-    offer.type = MsgType::HANDSHAKE;
-    offer.body = body;
-
-    out.frames.push_back(offer);
 
     s.state = SessionState::OFFERED;
 
     return true;
 }
 
+bool ChatCore::addOfferFrame(const PeerId& peer, const Session& s, Effects& out)
+{
+    const uint64_t sentAt = nextOfferTime();
+
+    unsigned char sig[crypto_sign_BYTES];
+    if (!signOffer(me, peer.data(), s.pk, sentAt, sig))
+    {
+        return false;
+    }
+
+    unsigned char time[OFFER_TIME_BYTES];
+    putUint64(time, sentAt);
+
+    vector<unsigned char> handshakePayload{static_cast<unsigned char>(HandshakeType::OFFER)};
+    handshakePayload.insert(handshakePayload.end(), s.pk, s.pk + crypto_kx_PUBLICKEYBYTES);
+    handshakePayload.insert(handshakePayload.end(), time, time + OFFER_TIME_BYTES);
+    handshakePayload.insert(handshakePayload.end(), sig, sig + crypto_sign_BYTES);
+
+    OutgoingFrame offer{};
+    offer.type = MsgType::HANDSHAKE;
+    offer.body = buildBody(peer, handshakePayload);
+    out.frames.push_back(offer);
+
+    return true;
+}
+
+uint64_t ChatCore::nextOfferTime()
+{
+    const uint64_t now = clock();
+    lastOfferSent = now > lastOfferSent ? now : lastOfferSent + 1;
+    return lastOfferSent;
+}
+
+bool ChatCore::offerIsFresh(const PeerId& sender, const IncomingHandshake& h, Effects& out)
+{
+    const auto last = lastOfferFrom.find(sender);
+    const optional<uint64_t> lastAccepted = (last != lastOfferFrom.end()) ? optional<uint64_t>(last->second) : nullopt;
+
+    string problem;
+    switch (checkFreshness(h.sentAt, clock(), lastAccepted))
+    {
+        case Freshness::FRESH:
+            lastOfferFrom[sender] = h.sentAt;
+            return true;
+        case Freshness::TOO_OLD:
+            problem = "made more than 10 minutes ago";
+            break;
+        case Freshness::TOO_NEW:
+            problem = "dated more than 10 minutes in the future";
+            break;
+        case Freshness::REPLAYED:
+            problem = "no newer than one already used";
+            break;
+    }
+
+    UiEvent warn{};
+    warn.kind = UiEventKind::WARNING;
+    warn.text = "Ignored an offer from " + displayName(contacts, sender) + ": " + problem + ". It may be a replay; if this keeps happening, check that both computers' clocks are right.";
+    warn.peerId = sender;
+    out.events.push_back(warn);
+    return false;
+}
 
 void ChatCore::cmdUsers(Effects& out)
 {
