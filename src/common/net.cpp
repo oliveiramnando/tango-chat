@@ -82,7 +82,7 @@ vector<vector<unsigned char>> buildUserListBodies(const vector<PeerId>& ids)
             body.insert(body.end(), ids[i].begin(), ids[i].end());
         }
 
-        bodies.push_back(move(body));
+        bodies.push_back(std::move(body));
         next += count;
     } while (next < ids.size());
     
