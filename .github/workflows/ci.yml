@@ -30,6 +30,14 @@ jobs:
 
       - name: Run unit tests (ASan + UBSan)
         run: make test
+      
+      - name: Allow ThreadSanitizer to start
+        # TSan can't start with the runner's default memory randomisation
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Load test (ThreadSanitizer server)
+        timeout-minutes: 5
+        run: make loadtest
 
   macos:
     name: macOS (clang)
