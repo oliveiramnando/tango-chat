@@ -26,14 +26,17 @@ HandshakeCheck checkHandshake(const vector<unsigned char>& payload, const PeerId
         }
 
         peerKey = payload.data() + 1;
-        const unsigned char* sig = payload.data() + 1 + crypto_kx_PUBLICKEYBYTES;
+        const unsigned char* time = peerKey + crypto_kx_PUBLICKEYBYTES;
+        const unsigned char* sig = time + OFFER_TIME_BYTES;
+        const uint64_t sentAt = getUint64(time);
 
-        if (!verifyOffer(sender.data(), myPk, peerKey, sig))
+        if (!verifyOffer(sender.data(), myPk, peerKey, sentAt, sig))
         {
             return HandshakeCheck::BAD_SIG;
         }
 
         memcpy(h.key.data(), peerKey, crypto_kx_PUBLICKEYBYTES);
+        h.sentAt = sentAt;
     }
     else if (h.kind == HandshakeType::REPLY)
     {
@@ -85,4 +88,27 @@ HandshakeAction decideHandshake(const Session& s, const IncomingHandshake& h)
 
     return HandshakeAction::IGNORE;
 }
+
+Freshness checkFreshness(uint64_t sentAt, uint64_t now, optional<uint64_t> lastAccepted)
+{
+    if (lastAccepted && sentAt <= *lastAccepted)
+    {
+        return Freshness::REPLAYED;
+    }
+
+    if (sentAt > now)
+    {
+        if (sentAt - now > OFFER_WINDOW_MS)
+        {
+            return Freshness::TOO_NEW;
+        }
+    }
+    else if (now - sentAt > OFFER_WINDOW_MS)
+    {
+        return Freshness::TOO_OLD;
+    }
+
+    return Freshness::FRESH;
+}
+
 
