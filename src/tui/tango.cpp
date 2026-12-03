@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "net.hpp"
+#include "util.hpp"
 #include "chatcore.hpp"
 #include "startup.hpp"
 #include "uistate.hpp"
@@ -225,13 +226,22 @@ int main(int argc, char* argv[])
     Screen screen;
     if (!startScreen(screen))
     {
-        cerr << "Could not start the full-screen interface." << endl;
+        cerr << "Could not start the full-screen interface: this system doesn't know your terminal type (TERM)." << endl;
+        cerr << "Try: TERM=xterm-256color ./tango" << endl;
         closeClient(setup);
         return 1;
     }
 
     ui.apply(infoLine("Let's Tango. j/k to pick a contact, Enter to open, i to type, Esc to stop, : for commands (:q to quit)."));
     ui.apply(infoLine("Your fingerprint: " + idFingerPrint(setup.id.pk)));
+
+    if (!screen.fallbackTerm.empty())
+    {
+        UiEvent e{};
+        e.kind = UiEventKind::NOTICE;
+        e.text = "This system doesn't know your terminal type (" + sanitizeForTerminal(screen.unknownTerm) + "), so Tango is using " + screen.fallbackTerm + ". Some keys or colours may be off.";
+        ui.apply(e);
+    }
 
     App app{setup.sock, core, ui, screen, {}};
     const Stop why = runLoop(app);

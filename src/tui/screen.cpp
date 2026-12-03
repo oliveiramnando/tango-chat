@@ -1,6 +1,7 @@
 #include "screen.hpp"
 
 #include <clocale>
+#include <cstdlib>
 
 namespace
 {
@@ -17,7 +18,8 @@ void deleteWindows(Screen& screen)
     }
 }
 
-bool started = false;
+SCREEN* term = nullptr;
+const char* const FALLBACK_TERMS[] = {"xterm-256color", "xterm", "vt100"};
 
 }
 
@@ -25,12 +27,25 @@ bool startScreen(Screen& screen)
 {
     setlocale(LC_ALL, "");
 
-    if(!initscr())
+    term = newterm(nullptr, stdout, stdin);
+    if (!term)
+    {
+        for (const char* fallback : FALLBACK_TERMS)
+        {
+            term = newterm(fallback, stdout, stdin);
+            if (term)
+            {
+                const char* name = std::getenv("TERM");
+                screen.unknownTerm = (name && *name) ? name : "not set";
+                screen.fallbackTerm = fallback;
+                break;
+            }
+        }
+    }
+    if (!term)
     {
         return false;
     }
-    
-    started = true;
 
     raw();
     noecho();
@@ -89,10 +104,11 @@ void layoutScreen(Screen& screen)
 void endScreen(Screen& screen)
 {
     deleteWindows(screen);
-    if (started)
+    if (term)
     {
         endwin();
-        started = false;
+        delscreen(term);
+        term = nullptr;
     }
 }
 

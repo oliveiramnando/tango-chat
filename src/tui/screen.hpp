@@ -4,6 +4,7 @@
 #include "chatcore.hpp"
 
 #include <ncurses.h>
+#include <string>
 
 struct Screen
 {
@@ -15,6 +16,9 @@ struct Screen
     int rows = 0;
     int cols = 0;
     bool tooSmall = false; // terminal is too small to display the UI
+
+    std::string unknownTerm;
+    std::string fallbackTerm;
 };
 
 constexpr int SIDEBAR_WIDTH = 22;
