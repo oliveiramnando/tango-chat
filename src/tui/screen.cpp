@@ -32,7 +32,8 @@ bool startScreen(Screen& screen)
     {
         for (const char* fallback : FALLBACK_TERMS)
         {
-            term = newterm(fallback, stdout, stdin);
+            std::string type = fallback;    // macOS's newterm takes a char*
+            term = newterm(type.data(), stdout, stdin);
             if (term)
             {
                 const char* name = std::getenv("TERM");
