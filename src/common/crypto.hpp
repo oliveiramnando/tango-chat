@@ -8,7 +8,8 @@
 
 #include "net.hpp"
 
-constexpr std::size_t OFFER_PAYLOAD_SIZE = 1 + crypto_kx_PUBLICKEYBYTES + crypto_sign_BYTES;  // 97
+constexpr std::size_t OFFER_TIME_BYTES =  8;
+constexpr std::size_t OFFER_PAYLOAD_SIZE = 1 + crypto_kx_PUBLICKEYBYTES + OFFER_TIME_BYTES + crypto_sign_BYTES;  // 105
 constexpr std::size_t REPLY_PAYLOAD_SIZE = 1 + crypto_kx_PUBLICKEYBYTES*2 + crypto_sign_BYTES;  // 129 
 
 // message payload: [8-byte counter][24-byte nonce][ciphertext][16-byte tag]
@@ -57,8 +58,8 @@ enum class OpenResult {
 bool loadOrCreateIdentity(const std::string& path, Identity& id);
 
 std::vector<unsigned char> buildHandshakeMessage(std::string_view label, const unsigned char* senderPk, const unsigned char* recipientPk, const unsigned char* ephPk, const unsigned char* answeredPk = nullptr);
-bool signOffer(const Identity& me, const unsigned char* recipientPk, const unsigned char* offerPk, unsigned char sig[crypto_sign_BYTES]);
-bool verifyOffer(const unsigned char* senderPk, const unsigned char* recipientPk, const unsigned char* offerPk, const unsigned char* sig);
+bool signOffer(const Identity& me, const unsigned char* recipientPk, const unsigned char* offerPk, uint64_t sentAt, unsigned char sig[crypto_sign_BYTES]);
+bool verifyOffer(const unsigned char* senderPk, const unsigned char* recipientPk, const unsigned char* offerPk, uint64_t sentAt, const unsigned char* sig);
 
 bool signReply(const Identity& me, const unsigned char* recipientPk, const unsigned char* replyPk, const unsigned char* answeredPk, unsigned char sig[crypto_sign_BYTES]);
 bool verifyReply(const unsigned char* senderPk, const unsigned char* recipientPk, const unsigned char* replyPk, const unsigned char* answeredPk, const unsigned char* sig);
@@ -78,6 +79,9 @@ std::string sessionFingerPrint(const Session& s);
 // ad is authenticated but not encrypted
 bool encrypt(const std::string& message, std::vector<unsigned char>& encrypted, const unsigned char* key, const unsigned char* ad = nullptr, std::size_t adLen = 0);
 bool decrypt(std::vector<unsigned char>& decryptedMessage, const std::string& encryptedMessage, const unsigned char* key, const unsigned char* ad = nullptr, std::size_t adLen = 0);
+
+void putUint64(unsigned char* out, uint64_t value);
+uint64_t getUint64(const unsigned char* in);
 
 std::vector<unsigned char> buildMessageAd(const unsigned char* senderPk, const unsigned char* recipientPk, uint64_t counter);
 

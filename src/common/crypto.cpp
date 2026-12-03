@@ -116,15 +116,25 @@ vector<unsigned char> buildHandshakeMessage(std::string_view label, const unsign
     return msg;
 }
 
-bool signOffer(const Identity& me, const unsigned char* recipientPk, const unsigned char* offerPk, unsigned char sig[crypto_sign_BYTES])
+static vector<unsigned char> buildOfferMessage(const unsigned char* senderPk, const unsigned char* recipientPk, const unsigned char* offerPk, uint64_t sentAt)
 {
-    vector<unsigned char> handshakeMsg = buildHandshakeMessage(OFFER_LABEL, me.pk, recipientPk, offerPk);
+    vector<unsigned char> msg = buildHandshakeMessage(OFFER_LABEL, senderPk, recipientPk, offerPk);
+
+    unsigned char t[OFFER_TIME_BYTES];
+    putUint64(t, sentAt);
+    msg.insert(msg.end(), t, t + OFFER_TIME_BYTES);
+    return msg;
+}
+
+bool signOffer(const Identity& me, const unsigned char* recipientPk, const unsigned char* offerPk, uint64_t sentAt, unsigned char sig[crypto_sign_BYTES])
+{
+    vector<unsigned char> handshakeMsg = buildOfferMessage(me.pk, recipientPk, offerPk, sentAt);
     return crypto_sign_detached(sig, nullptr, handshakeMsg.data(), handshakeMsg.size(), me.sk) == 0;
 }
 
-bool verifyOffer(const unsigned char* senderPk, const unsigned char* recipientPk, const unsigned char* offerPk, const unsigned char* sig)
+bool verifyOffer(const unsigned char* senderPk, const unsigned char* recipientPk, const unsigned char* offerPk, uint64_t sentAt, const unsigned char* sig)
 {
-    vector<unsigned char> handshakeMsg = buildHandshakeMessage(OFFER_LABEL, senderPk, recipientPk, offerPk);
+    vector<unsigned char> handshakeMsg = buildOfferMessage(senderPk, recipientPk, offerPk, sentAt);
     return crypto_sign_verify_detached(sig, handshakeMsg.data(), handshakeMsg.size(), senderPk) == 0;
 }
 
@@ -319,23 +329,23 @@ bool decrypt(vector<unsigned char>& decryptedMessage, const string& encryptedMes
 }
 
 // big-endian, so the byte order on the wire doesn't depend on the machine
-static void putCounter(unsigned char* out, uint64_t counter)
+void putUint64(unsigned char* out, uint64_t value)
 {
     for (int i = 7; i >= 0; --i)
     {
-        out[i] = static_cast<unsigned char>(counter & 0xFF);
-        counter >>= 8;
+        out[i] = static_cast<unsigned char>(value & 0xFF);
+        value >>= 8;
     }
 }
 
-static uint64_t getCounter(const unsigned char* in)
+uint64_t getUint64(const unsigned char* in)
 {
-    uint64_t counter = 0;
+    uint64_t value = 0;
     for (int i = 0; i < 8; ++i)
     {
-        counter = (counter << 8) | in[i];
+        value = (value << 8) | in[i];
     }
-    return counter;
+    return value;
 }
 
 vector<unsigned char> buildMessageAd(const unsigned char* senderPk, const unsigned char* recipientPk, uint64_t counter)
@@ -346,7 +356,7 @@ vector<unsigned char> buildMessageAd(const unsigned char* senderPk, const unsign
     ad.insert(ad.end(), recipientPk, recipientPk + crypto_sign_PUBLICKEYBYTES);
 
     unsigned char c[MESSAGE_COUNTER_BYTES];
-    putCounter(c, counter);
+    putUint64(c, counter);
     ad.insert(ad.end(), c, c + MESSAGE_COUNTER_BYTES);
     return ad;
 }
@@ -364,7 +374,7 @@ bool sealMessage(Session& s, const unsigned char* myPk, const unsigned char* pee
 
     // [counter][nonce][ciphertext][tag]
     payload.assign(MESSAGE_COUNTER_BYTES, 0);
-    putCounter(payload.data(), counter);
+    putUint64(payload.data(), counter);
     payload.insert(payload.end(), encrypted.begin(), encrypted.end());
 
     ++s.txCounter;      // only once the message exists, so numbers have no gaps
@@ -377,7 +387,7 @@ OpenResult openMessage(Session& s, const unsigned char* peerPk, const unsigned c
     {
         return OpenResult::INVALID;
     }
-    const uint64_t counter = getCounter(reinterpret_cast<const unsigned char*>(payload.data()));
+    const uint64_t counter = getUint64(reinterpret_cast<const unsigned char*>(payload.data()));
 
     // authenticate first: only a genuine message may move the counter
     const vector<unsigned char> ad = buildMessageAd(peerPk, myPk, counter);
