@@ -28,7 +28,7 @@ The server authenticates users and routes frames, but it never holds conversatio
 - **Input validation:** Frame lengths, message types, IDs, public-key sizes, signatures, ciphertext sizes, profile and contact names, command arguments and contacts-file lines are checked before use. Malformed or unauthenticated data is rejected without crashing.
 - **Load generator:** `loadgen` drives the server with hundreds of headless clients doing real logins, handshakes and encrypted messages, and reports correctness (lost, reordered and misdelivered messages), throughput, latency percentiles and fairness. Modes for paced load, many-to-one traffic, constant reconnects and clients that stop reading reproduced several concurrency bugs, which are now fixed. Results are in [`docs/benchmarks.md`](docs/benchmarks.md).
 - **Testable client core:** All of the client's logic (commands, handshakes, sending and receiving messages, presence) lives in a core that does no I/O: it takes received frames and typed lines and returns the frames to send and the events to show. Both clients are thin front ends around it, so the logic is tested without a network or a terminal; the full-screen interface was added without changing it.
-- **Tests and CI:** [doctest](https://github.com/doctest/doctest) unit tests for framing, cryptography, the handshake rules, the client core, the full-screen interface's state and key handling, contacts and input parsing, plus integration tests that start the real server and talk to it over TCP. All tests run with AddressSanitizer and UndefinedBehaviorSanitizer, on Ubuntu and macOS, on every push through GitHub Actions.
+- **Tests and CI:** [doctest](https://github.com/doctest/doctest) unit tests for framing, cryptography, the handshake rules, the client core, the full-screen interface's state and key handling, contacts and input parsing, plus integration tests that start the real server and talk to it over TCP. All tests run with AddressSanitizer and UndefinedBehaviorSanitizer, on Ubuntu and macOS, on every push through GitHub Actions, followed on Ubuntu by a load test against a server built with ThreadSanitizer.
 - **Full-screen interface:** `tango` shows your contacts in a sidebar (online, secured, connecting and unread at a glance), one conversation pane per contact, a header with the session fingerprint, and an input line with cursor editing. Messages from other contacts wait in their own pane instead of interrupting the one you are reading, while security warnings always appear where you are looking. Text is word-wrapped by display width, so accented characters and emoji are never split, and the layout follows terminal resizes.
 - **Vim-style keys:** `tango` has NORMAL, INSERT and COMMAND modes, shown by a coloured badge on the input line. In NORMAL mode, `h` and `l` move between the sidebar and the chat, `j` and `k` pick a contact or scroll the conversation, `gg` and `G` jump to the top or bottom, `Ctrl+U` and `Ctrl+D` scroll half a page, and Enter opens the selected contact. `i` starts typing a message, Esc stops, and `:` runs a command (`:chat bob`, `:q`).
 - **Line-based client:** `client` prints the same conversation as plain coloured lines, with live line editing and a prompt that shows who you are talking to (`you -> bob >`). It is handy over slow connections and for scripting.
@@ -44,7 +44,7 @@ The server authenticates users and routes frames, but it never holds conversatio
 | Concurrency | Server: `std::thread`, `std::mutex`, `std::atomic`, `std::shared_ptr`, `std::latch`; client: single-threaded `poll()` event loop |
 | Cryptography | libsodium (Ed25519 `crypto_sign`, X25519 `crypto_kx`, XChaCha20-Poly1305, BLAKE2b via `crypto_generichash`) |
 | Terminal | ncurses (wide-character build, for UTF-8) for `tango`; `termios` and ANSI escape sequences for `client` |
-| Testing | doctest, AddressSanitizer, UndefinedBehaviorSanitizer, custom load generator |
+| Testing | doctest, AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer, custom load generator |
 | CI | GitHub Actions (Ubuntu with `g++`, macOS with `clang`) |
 | Build | GNU Make, `g++` |
 
@@ -241,6 +241,14 @@ The report gives, in order:
 
 The exit code is `0` only if the verdict is `OK`. Measured results, and the bugs the tool found, are recorded in [`docs/benchmarks.md`](docs/benchmarks.md).
 
+### In CI
+
+```bash
+make loadtest
+```
+
+This builds the server with **ThreadSanitizer**, which watches every memory access the server's threads make and reports any two that touch the same data without a lock between them, then runs `loadgen` against it once in each mode: steady, fan-in, churn, stalled and paced, a few seconds in all. It fails if any run reports a lost, reordered or misdelivered message, or if the server dies; the ThreadSanitizer build stops at the first data race and prints where it happened. CI runs it on every push, so a change that breaks delivery or introduces a race fails the build instead of waiting to be found by hand. The script is [`tools/loadtest.sh`](tools/loadtest.sh).
+
 > On WSL, keep the server's output out of `/mnt/c`, for example in `/tmp`; writes to the Windows drive are slow enough to distort the measurements.
 
 ## How It Works
@@ -426,7 +434,7 @@ The tag lets the recipient reject any message that was altered, truncated or enc
 tango-chat/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml          # Build and test on Ubuntu and macOS on every push
+│       └── ci.yml          # Build and test on Ubuntu and macOS, and load test on Ubuntu, on every push
 ├── src/
 │   ├── common/             # Shared by the client, the server and the bots
 │   │   ├── net.cpp         # Framing, addressed bodies, split user lists, socket helpers, TCP_NODELAY
@@ -475,12 +483,14 @@ tango-chat/
 │   ├── test_util.cpp       # Name validation, command parsing, terminal sanitizing
 │   └── test_integration.cpp  # Real server over TCP: login, offers and replies, routing, long user lists, malformed frames
 ├── tools/
-│   └── loadgen.cpp         # Load generator: correctness, throughput, latency and fairness under load
+│   ├── loadgen.cpp         # Load generator: correctness, throughput, latency and fairness under load
+│   └── loadtest.sh         # Runs every loadgen mode against a ThreadSanitizer server (make loadtest, CI)
 ├── docs/
 │   └── benchmarks.md       # Load test results, bugs found and before/after numbers
 ├── experiments/
 │   └── terminal_test.cpp   # Early terminal input experiments (not built)
-├── Makefile                # server, tango, client, test, loadgen and clean targets
+├── Makefile                # server, tango, client, test, loadgen, loadtest and clean targets
+├── .gitattributes          # Shell scripts keep LF line endings on every checkout
 ├── .gitignore
 ├── LICENSE                 # MIT license
 └── README.md
@@ -534,13 +544,13 @@ Do not rely on this project to protect sensitive information.
 - [x] Full-screen terminal UI (`tango`): contacts sidebar, a pane per conversation, unread marks, cursor editing, resizing
 - [x] Vim-style keys in `tango`: NORMAL, INSERT and COMMAND modes, picking contacts with `j`/`k`, `:` commands
 - [x] Scrolling back through a conversation in `tango` (`j`/`k`, `Ctrl+U`/`Ctrl+D`, `gg`/`G`)
+- [x] Run the load generator in CI, against a ThreadSanitizer build of the server
 - [ ] Keep the view still while scrolled up when new messages arrive
 - [ ] Typing non-ASCII characters in `tango`
-- [ ] Start `tango` on terminals ncurses doesn't know (such as `xterm-ghostty` over SSH) instead of exiting
+- [x] Start `tango` on terminals ncurses doesn't know (such as `xterm-ghostty` over SSH) instead of exiting
+- [ ] Per-connection outgoing queues or a `poll()`-based server, so one slow client never delays a broadcast
 - [ ] `make install`, standard config and data paths, releases and a Homebrew tap
 - [ ] Group chat
-- [ ] Per-connection outgoing queues or a `poll()`-based server, so one slow client never delays a broadcast
-- [ ] Run the load generator in CI
 
 ## License
 
