@@ -17,6 +17,7 @@ The server authenticates users and routes frames, but it never holds conversatio
 - **Safe terminal output:** Text from other users and from the server is cleaned before it is printed. Control characters (such as escape sequences and newlines), Unicode direction overrides and invalid UTF-8 are shown as `?`, so a message can't redraw the screen, fake a line from another contact, or fake a security notice.
 - **Live presence:** The server sends the list of online users at login (split over several frames when it is long), then notifies clients as users come online or go offline, always in order.
 - **Signed offer/reply handshakes:** A conversation starts with a signed *offer* and is answered with a signed *reply* that names the offer it answers, so neither side ever has to guess what a handshake means. Both are bound to both users' IDs, and the receiver verifies the signature before touching any session, so forged, altered, redirected or stale handshakes are rejected and cannot disturb an existing conversation.
+- **Fresh offers only:** Every offer signs the time it was made. Offers more than 10 minutes old (or ahead), or no newer than the last one accepted from that contact, are rejected with a warning, so a recorded offer can't be replayed later to break a conversation.
 - **Reliable connection setup:** If both people start a chat at the same moment, the two offers are resolved the same way on both sides. If a handshake gets no reply (for example because the peer had not added you yet), running `/chat` again sends a fresh offer straight away.
 - **End-to-end encryption:** XChaCha20-Poly1305 authenticated encryption with a fresh random 24-byte nonce for every message.
 - **Replay and reordering protection:** Every message carries a number that is authenticated together with both users' IDs. Repeated or out-of-order messages are rejected, and missing ones are reported.
@@ -103,10 +104,10 @@ make test
 This builds the server, then builds `run_tests` from every `tests/test_*.cpp` file with AddressSanitizer and UndefinedBehaviorSanitizer enabled, and runs it:
 
 - **Unit tests** cover framing, handshake signing and verification, key derivation, encryption, message numbering (replays, gaps, altered counters and IDs), the contacts file, name and command parsing, and cleaning received text for the terminal.
-- **Handshake tests** check every row of the handshake rules, including crossed offers over hundreds of random key pairs, and that a handshake is rejected if any byte is changed or it is passed off as from or for someone else.
+- **Handshake tests** check every row of the handshake rules, including crossed offers over hundreds of random key pairs, and that a handshake is rejected if any byte (including the offer's time) is changed or it is passed off as from or for someone else. The freshness rule is tested at every boundary: exactly 10 minutes old or ahead, one millisecond past either, equal to the last accepted offer, and the smallest and largest possible times.
 - **Interface state tests** feed the full-screen client's state model the core's events and check what each pane shows: messages filed under the right person and marked unread, warnings shown wherever you are and also kept in that person's pane, command output where it was typed, switching conversations, and the per-pane line limit. The state model has no drawing code, so it is tested without a terminal.
 - **Key handling tests** press keys on the full-screen client's input model and check the result: switching modes, editing the message and command lines, moving focus and the contact selection (which follows the person when the list changes), opening a chat, turning `:` commands into the same `/` commands, and scrolling (`gg`, `G`, half pages, never below the bottom, back to the bottom after sending). Random key sequences check that the cursor never leaves the line, a chat is never opened with someone outside the list, and the scroll never goes negative. The input model knows nothing about ncurses, so it is tested without a terminal.
-- **Client core tests** feed the core received frames and typed lines and check what it sends and shows: every frame type, every command (with a temporary contacts file), the message size limit, the kind of every message and who each event is about, the contact-list and current-chat queries, and whole conversations between two cores, typed command by command and relayed through a fake server, including both users starting a chat at the same moment.
+- **Client core tests** feed the core received frames and typed lines and check what it sends and shows: every frame type, every command (with a temporary contacts file), the message size limit, the kind of every message and who each event is about, the contact-list and current-chat queries, and whole conversations between two cores, typed command by command and relayed through a fake server, including both users starting a chat at the same moment. Each test core runs on a clock the test controls, so offers can be made stale, replayed after a reconnect, or sent between clocks a few minutes apart, all without waiting.
 - **Integration tests** start `./server` on a free port and connect headless clients to it. They check login, presence, signed offers and replies, private message delivery, rejection of a message delivered twice, rejected logins, offline recipients (`USER_NOT_FOUND`), a user list too long for one frame (300 users), and that malformed frames close only the offending connection while the server keeps running. The server's output during these tests is written to `server_test.log`.
 
 The sanitizers fail the run at the first out-of-bounds memory access or undefined behavior, even if every check would otherwise pass.
@@ -255,8 +256,9 @@ Client A                    Relay Server                    Client B
    |  (both: compare fingerprints out of band, then /add)       |
    |                             |                              |
    |  /chat B                    |                              |
-   |--- OFFER [B][eA][sig A] --->|--- OFFER [A][eA][sig A] ---->|
+   |--- OFFER [B][eA][t][sig A]->|--- OFFER [A][eA][t][sig A]-->|
    |                             |   verify, A is a contact,    |
+   |                             |   t is fresh,                |
    |                             |   derive rx/tx, wipe secret  |
    |<-- REPLY [A][eB][eA][sig B]-|<-- REPLY [A][eB][eA][sig B] -|
    |  verify, B is a contact,    |                              |
@@ -294,14 +296,15 @@ The file is rewritten in full on every `/add` and `/remove`. The client writes `
 3. `/chat name` looks the contact up and checks they are online. It then generates a fresh ephemeral key pair and sends a signed **offer**. When the peer accepts, it answers with a signed **reply** containing its own ephemeral key **and the offer key it is answering**:
 
    ```text
-   offer:  "tcpchat-offer-v1" || sender ID || recipient ID || offer key
+   offer:  "tcpchat-offer-v2" || sender ID || recipient ID || offer key || time
    reply:  "tcpchat-reply-v1" || sender ID || recipient ID || reply key || answered offer key
    ```
 
-   Only the keys and signature are sent; the receiver rebuilds the signed message. Including both IDs means a handshake meant for one user cannot be redirected to another. The separate labels mean an offer's signature can never be passed off as a reply's, or a login signature as either.
+   Only the keys, the offer's time and the signature are sent; the receiver rebuilds the signed message. Including both IDs means a handshake meant for one user cannot be redirected to another. The separate labels mean an offer's signature can never be passed off as a reply's, or a login signature as either. The time is in milliseconds since 1970, and each offer a client sends is at least one millisecond newer than its last, even if two are sent in the same millisecond or the clock goes back. (The `v2` label marks the change from offers without a time: clients from before it can't talk to newer ones.)
 4. On receiving a `HANDSHAKE`, the client reads the kind byte, checks the payload has exactly the size for that kind, and verifies the signature against the sender's ID (stamped by the server). If any check fails, the frame is dropped **before any session is looked up or changed**.
 5. If the signature is valid but the sender is **not a saved contact**, the client ignores the handshake, with a notice showing their fingerprint the first time that person tries: no session is created and no reply is sent.
-6. For a contact, the client applies these rules:
+6. For an offer from a contact, the client checks that it is **fresh** before looking at any session. It is rejected, with a warning that suggests checking both computers' clocks, if it was made more than **10 minutes** before now, is dated more than 10 minutes ahead, or is **no newer than the last offer accepted from that contact**. The time of each accepted offer is remembered per contact for as long as the client runs, even after that contact goes offline, which is exactly when an attacker would replay one. The window allows for clocks that are a few minutes off.
+7. For a contact, the client applies these rules:
 
    | Session state | Received | Action |
    | --- | --- | --- |
@@ -313,10 +316,10 @@ The file is rewritten in full on every `/add` and `/remove`. The client writes `
    | Anything else | Reply | Stale or not for us: ignore |
 
    Because both sides see the same two offer keys, crossed offers are always resolved the same way. Sending an offer again is harmless, since a copy the peer has already answered is ignored as a duplicate.
-7. Each client derives a **receive (`rx`)** and **transmit (`tx`)** key and wipes its ephemeral secret key. One side's `tx` equals the other side's `rx`. Both print the peer's name and a session fingerprint (a BLAKE2b hash of both ephemeral keys, in initiator-then-responder order).
-8. Running `/chat` again while an offer is unanswered sends a fresh offer immediately. A late reply to the old offer no longer matches and is ignored, so retrying is safe at any time.
-9. Messages (`name : message`) that would not fit in one frame are refused before they are numbered, so they never cause a false missing-message warning. Messages that fit are numbered from 0 in each direction of each session, encrypted with that peer's `tx` and a new random nonce, sent addressed to the peer, and decrypted by the recipient with its `rx` for the sender (see [Encryption](#encryption)). The recipient displays the name it saved for the sender's ID and ignores the name inside the message. Messages from peers without a Ready session, that fail authentication, or that repeat an earlier number are rejected; if numbers are skipped, the recipient is warned that earlier messages never arrived.
-10. When a peer goes offline, or is removed from your contacts, the client wipes and removes that peer's session.
+8. Each client derives a **receive (`rx`)** and **transmit (`tx`)** key and wipes its ephemeral secret key. One side's `tx` equals the other side's `rx`. Both print the peer's name and a session fingerprint (a BLAKE2b hash of both ephemeral keys, in initiator-then-responder order).
+9. Running `/chat` again while an offer is unanswered sends a fresh offer immediately. A late reply to the old offer no longer matches and is ignored, so retrying is safe at any time.
+10. Messages (`name : message`) that would not fit in one frame are refused before they are numbered, so they never cause a false missing-message warning. Messages that fit are numbered from 0 in each direction of each session, encrypted with that peer's `tx` and a new random nonce, sent addressed to the peer, and decrypted by the recipient with its `rx` for the sender (see [Encryption](#encryption)). The recipient displays the name it saved for the sender's ID and ignores the name inside the message. Messages from peers without a Ready session, that fail authentication, or that repeat an earlier number are rejected; if numbers are skipped, the recipient is warned that earlier messages never arrived.
+11. When a peer goes offline, or is removed from your contacts, the client wipes and removes that peer's session.
 
 ### Client Design
 
@@ -325,7 +328,8 @@ The client is split into a **core** and a **front end**, so that the logic can b
 - **The core** (`src/core/`, class `ChatCore`) holds the chat state (sessions, contacts, who is online, the selected conversation) and makes every decision, but does no I/O. It has two entry points: `onFrame` for a frame received from the server and `onInput` for a line the user typed. Each returns **effects**: the frames to send, the events to show (a message, a verified connection with its fingerprint, a notice or warning, a command's output, the message you sent, a change of conversation) and whether the connection must close.
 - **Every event says what it is and who it is about.** Its kind tells the front end how to show it: a **warning** when something failed, the input was wrong, or received data is bad or suspicious (a failed decryption, a replayed message, an invalid signature); a **notice** for ordinary network events (someone unknown wants to chat, a user is not online); and **info** for command output. Events about one person carry that person's ID, so a front end can file each one under the right conversation without relying on display names.
 - **Read-only queries for drawing:** `contactList()` returns every contact, sorted by name, with whether they are online and the state of the session with them; `currentChat()` returns the selected conversation. Both are `const` and never change any state, so a front end can redraw a sidebar from them at any time instead of keeping its own copy.
-- **The handshake rules are separate functions:** `checkHandshake` parses a handshake and verifies its signature, and `decideHandshake` picks the action from the session state, following the table above. Neither touches a socket or a session, so each rule is tested directly.
+- **The handshake rules are separate functions:** `checkHandshake` parses a handshake and verifies its signature, `checkFreshness` decides whether an offer's time is acceptable, and `decideHandshake` picks the action from the session state, following the table above. None of them touches a socket, a session or the clock, so each rule is tested directly.
+- **The core never reads the clock itself.** It asks a `Clock` it is given: the system time in the clients, and a number the test controls in the tests.
 - **Shared startup** (`src/frontend/`): both clients call `startClient()`, which reads the command line, loads the profile, identity and contacts, connects, logs in and asks for a chat name, and `closeClient()`, which wipes the identity key and closes the socket. Every failure after the key is loaded goes through `closeClient()`, so the key is wiped on every exit path.
 - **The line-based front end** (`src/terminal/client.cpp`) runs a single-threaded event loop: `poll()` waits on both the keyboard and the server socket, and whichever is ready is handed to the core. The front end applies the effects (sends the frames and draws the events) and goes back to waiting. With one thread there is nothing to lock, and every way of leaving the loop (quitting, the server closing the connection, a fatal frame) returns to `main`, which wipes the identity key, restores the terminal and closes the socket.
 - **The full-screen front end** (`src/tui/`) uses the same kind of loop, but keeps the screen as a picture of the state instead of printing as things happen:
@@ -382,9 +386,9 @@ A `HANDSHAKE` payload starts with a kind byte:
 | Kind | Value | Payload | Size |
 | --- | --- | --- | --- |
 | Reply | 1 | `[kind][32-byte reply key][32-byte answered offer key][64-byte signature]` | 129 bytes |
-| Offer | 2 | `[kind][32-byte offer key][64-byte signature]` | 97 bytes |
+| Offer | 2 | `[kind][32-byte offer key][8-byte time][64-byte signature]` | 105 bytes |
 
-The kind byte itself is not signed, but it decides which label the signature is checked with, so changing it makes verification fail.
+The kind byte itself is not signed, but it decides which label the signature is checked with, so changing it makes verification fail. The offer's time is a big-endian count of milliseconds since 1970, and it is signed, so changing it also makes verification fail.
 
 A frame can't exceed 8,192 bytes, so the list of online users is sent as one or more `USER_LIST` frames of up to 255 IDs, (8,192 − 1 type byte − 1 flag byte) / 32. The client adds each frame's IDs to its list; at least one frame is always sent, even for an empty list.
 
@@ -487,7 +491,7 @@ tango-chat/
 This is an experimental application, **not an audited or production-ready secure messenger**.
 
 - **Contacts are only as good as the first fingerprint check:** The client trusts whatever ID you save with `/add`. If you add someone without comparing fingerprints, a malicious server could have shown you an identity it controls. Comparing fingerprints out of band once, before adding, is what makes a contact trustworthy.
-- **Old offers can be replayed:** A malicious server could resend an earlier, genuinely signed offer. The receiver treats it as the peer starting over and replies to it. The server cannot read any messages this way, because that offer's ephemeral secret was wiped long ago, but it would break the session until one side runs `/chat` again. Replayed *replies* are already rejected, since they no longer answer the current offer.
+- **Replayed offers depend on clocks and memory:** A malicious server could resend an earlier, genuinely signed offer to break a conversation (it could not read anything, since that offer's secret was wiped long ago). Offers older than 10 minutes, or no newer than the last one accepted, are rejected, but two gaps remain. A client that has just started remembers no earlier offers, so an offer under 10 minutes old could be replayed to it once. And the check relies on both computers' clocks being roughly right: a clock more than 10 minutes off makes genuine offers fail, and a clock that is wrong and later corrected can leave a client's offers dated ahead until it restarts. Replayed *replies* are always rejected, since they no longer answer the current offer.
 - **Local files are protected only by permissions:** Each `identity.key` and `contacts` file is protected only by file and folder permissions (`0600` and `0700`). Anyone who can write to your profile folder could swap a contact's ID or steal your identity.
 - **Dropped messages are only noticed later:** If messages are withheld, the recipient is warned when the next message arrives, not before. The last messages of a conversation could be dropped without any warning.
 - **Limited protection against denial of service:** The login timeout and the 1,000-connection cap stop the simplest resource exhaustion, but there are no per-address limits or rate limits, so a determined client can still fill the server or flood other users.
@@ -519,7 +523,7 @@ Do not rely on this project to protect sensitive information.
 - [x] Load generator with paced, fan-in, churn and stalled-client modes, and recorded benchmarks
 - [x] Fix server concurrency bugs found under load: interleaved frames, reused sockets, sends under the registry lock, Nagle delays, per-message logging
 - [x] Login timeout, connection cap, and user lists longer than one frame
-- [ ] Freshness check for offers, so a replayed old offer is rejected
+- [x] Freshness check for offers, so a replayed old offer is rejected
 - [x] Split the client into a core and a front end, with unit tests for the handshake rules
 - [x] Group the sources by layer: common, core, terminal, server and bot
 - [x] Single-threaded `poll()` event loop in the terminal client
@@ -530,12 +534,13 @@ Do not rely on this project to protect sensitive information.
 - [x] Full-screen terminal UI (`tango`): contacts sidebar, a pane per conversation, unread marks, cursor editing, resizing
 - [x] Vim-style keys in `tango`: NORMAL, INSERT and COMMAND modes, picking contacts with `j`/`k`, `:` commands
 - [x] Scrolling back through a conversation in `tango` (`j`/`k`, `Ctrl+U`/`Ctrl+D`, `gg`/`G`)
+- [ ] Keep the view still while scrolled up when new messages arrive
+- [ ] Typing non-ASCII characters in `tango`
 - [ ] Start `tango` on terminals ncurses doesn't know (such as `xterm-ghostty` over SSH) instead of exiting
 - [ ] `make install`, standard config and data paths, releases and a Homebrew tap
+- [ ] Group chat
 - [ ] Per-connection outgoing queues or a `poll()`-based server, so one slow client never delays a broadcast
 - [ ] Run the load generator in CI
-- [ ] Typing non-ASCII characters in `tango`
-- [ ] Group chat
 
 ## License
 
