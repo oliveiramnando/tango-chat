@@ -240,14 +240,20 @@ TestKey randomKey()
     return k;
 }
 
-// a genuine offer payload from `from` to `to`: [kind][offer key][sig], as the client builds it
-vector<unsigned char> offerPayload(const Party& from, const Party& to, const TestKey& offerKey)
+const uint64_t SOME_TIME = 1'700'000'000'000;   // November 2023, in ms since 1970
+
+// a genuine offer payload from `from` to `to`: [kind][offer key][time][sig], as the client builds it
+vector<unsigned char> offerPayload(const Party& from, const Party& to, const TestKey& offerKey, uint64_t sentAt = SOME_TIME)
 {
     unsigned char sig[crypto_sign_BYTES];
-    REQUIRE(signOffer(from.id, to.id.pk, offerKey.data(), sig));
+    REQUIRE(signOffer(from.id, to.id.pk, offerKey.data(), sentAt, sig));
+
+    unsigned char time[OFFER_TIME_BYTES];
+    putUint64(time, sentAt);
 
     vector<unsigned char> payload{static_cast<unsigned char>(HandshakeType::OFFER)};
     payload.insert(payload.end(), offerKey.begin(), offerKey.end());
+    payload.insert(payload.end(), time, time + OFFER_TIME_BYTES);
     payload.insert(payload.end(), sig, sig + crypto_sign_BYTES);
     return payload;
 }
@@ -301,6 +307,30 @@ TEST_CASE("checkHandshake: a genuine offer is OK and fills kind and key")
     CHECK(h.kind == HandshakeType::OFFER);
     CHECK(h.key == offerKey);
     CHECK(h.answered == TestKey{});   // offers don't answer anything
+    CHECK(h.sentAt == SOME_TIME);
+}
+
+TEST_CASE("checkHandshake: the offer's time is read exactly, at any value")
+{
+    Party alice = makeParty(), bob = makeParty();
+    for (uint64_t sentAt : {uint64_t{0}, uint64_t{1}, SOME_TIME, uint64_t{0x0102030405060708}, ~uint64_t{0}})
+    {
+        CAPTURE(sentAt);
+        IncomingHandshake h{};
+        REQUIRE(checkFromAlice(alice, bob, offerPayload(alice, bob, randomKey(), sentAt), h) == "OK");
+        CHECK(h.sentAt == sentAt);
+    }
+}
+
+TEST_CASE("checkHandshake: an offer with the time cut out is BAD_SIZE (an old 97-byte offer)")
+{
+    Party alice = makeParty(), bob = makeParty();
+    vector<unsigned char> payload = offerPayload(alice, bob, randomKey());
+    payload.erase(payload.begin() + 1 + 32, payload.begin() + 1 + 32 + OFFER_TIME_BYTES);
+    REQUIRE(payload.size() == 97);
+
+    IncomingHandshake h{};
+    CHECK(checkFromAlice(alice, bob, payload, h) == "BAD_SIZE");
 }
 
 TEST_CASE("checkHandshake: a genuine reply is OK and fills kind, key and answered")
@@ -459,11 +489,7 @@ TEST_CASE("checkHandshake: a signature made by someone else is rejected")
     TestKey offerKey = randomKey();
 
     // carol signs an offer as if it were from alice
-    unsigned char sig[crypto_sign_BYTES];
-    REQUIRE(signOffer(carol.id, bob.id.pk, offerKey.data(), sig));
-    vector<unsigned char> payload{static_cast<unsigned char>(HandshakeType::OFFER)};
-    payload.insert(payload.end(), offerKey.begin(), offerKey.end());
-    payload.insert(payload.end(), sig, sig + crypto_sign_BYTES);
+    vector<unsigned char> payload = offerPayload(carol, bob, offerKey);
 
     IncomingHandshake h{};
     CHECK(checkFromAlice(alice, bob, payload, h) == "BAD_SIG");
@@ -486,6 +512,18 @@ TEST_CASE("checkHandshake: a failed check leaves no unverified keys in h")
     CHECK(h.kind == HandshakeType::REPLY);
     CHECK(h.key == TestKey{});
     CHECK(h.answered == TestKey{});
+}
+
+TEST_CASE("checkHandshake: an offer that fails leaves no unverified time in h")
+{
+    Party alice = makeParty(), bob = makeParty();
+    vector<unsigned char> offer = offerPayload(alice, bob, randomKey());
+    offer.back() ^= 0x01;   // break the signature
+
+    IncomingHandshake h{};
+    h.sentAt = 12345;       // leftover from an earlier offer
+    REQUIRE(checkFromAlice(alice, bob, offer, h) == "BAD_SIG");
+    CHECK(h.sentAt == 0);
 }
 
 TEST_CASE("checkHandshake: an offer after a reply doesn't keep the old answered key")
@@ -516,4 +554,86 @@ TEST_CASE("checkHandshake then decideHandshake: a full offer and reply between t
     IncomingHandshake atAlice{};
     REQUIRE(name(checkHandshake(replyPayload(bob, alice, keyOf(0x20), keyOf(0x10)), bob.pid, alice.id.pk, atAlice)) == "OK");
     CHECK(name(decideHandshake(aliceSession, atAlice)) == "DERIVE");
+}
+
+// ---------- checkFreshness ----------
+
+namespace
+{
+const uint64_t NOW = 1'700'000'000'000;
+const uint64_t W = OFFER_WINDOW_MS;
+
+string name(Freshness f)
+{
+    switch (f)
+    {
+        case Freshness::FRESH:    return "FRESH";
+        case Freshness::TOO_OLD:  return "TOO_OLD";
+        case Freshness::TOO_NEW:  return "TOO_NEW";
+        case Freshness::REPLAYED: return "REPLAYED";
+    }
+    return "?";
+}
+
+string fresh(uint64_t sentAt, optional<uint64_t> lastAccepted = nullopt)
+{
+    return name(checkFreshness(sentAt, NOW, lastAccepted));
+}
+}
+
+TEST_CASE("checkFreshness: the window is 10 minutes")
+{
+    CHECK(OFFER_WINDOW_MS == 600'000);
+}
+
+TEST_CASE("checkFreshness: an offer made just now is fresh")
+{
+    CHECK(fresh(NOW) == "FRESH");
+    CHECK(fresh(NOW - 1) == "FRESH");
+    CHECK(fresh(NOW + 1) == "FRESH");    // their clock is a little ahead
+}
+
+TEST_CASE("checkFreshness: exactly 10 minutes old is still fresh; a millisecond more is not")
+{
+    CHECK(fresh(NOW - W) == "FRESH");
+    CHECK(fresh(NOW - W - 1) == "TOO_OLD");
+    CHECK(fresh(NOW - 7 * 24 * 60 * 60 * 1000ull) == "TOO_OLD");    // last week's offer
+}
+
+TEST_CASE("checkFreshness: exactly 10 minutes ahead is still fresh; a millisecond more is not")
+{
+    CHECK(fresh(NOW + W) == "FRESH");
+    CHECK(fresh(NOW + W + 1) == "TOO_NEW");
+}
+
+TEST_CASE("checkFreshness: extreme times don't wrap around")
+{
+    // unsigned subtraction the wrong way round would turn these upside down
+    CHECK(fresh(0) == "TOO_OLD");
+    CHECK(fresh(~uint64_t{0}) == "TOO_NEW");
+    CHECK(name(checkFreshness(0, 0, nullopt)) == "FRESH");
+    CHECK(name(checkFreshness(W, 0, nullopt)) == "FRESH");
+    CHECK(name(checkFreshness(W + 1, 0, nullopt)) == "TOO_NEW");
+    CHECK(name(checkFreshness(~uint64_t{0}, ~uint64_t{0}, nullopt)) == "FRESH");
+    CHECK(name(checkFreshness(0, ~uint64_t{0}, nullopt)) == "TOO_OLD");
+}
+
+TEST_CASE("checkFreshness: an offer no newer than the last one accepted is a replay")
+{
+    CHECK(fresh(NOW, NOW) == "REPLAYED");             // the same offer again
+    CHECK(fresh(NOW - 5, NOW) == "REPLAYED");         // an older one, still inside the window
+    CHECK(fresh(NOW + 1, NOW) == "FRESH");            // one millisecond newer
+    CHECK(fresh(NOW, NOW - 1) == "FRESH");
+}
+
+TEST_CASE("checkFreshness: a replay is reported as a replay, even when it is also too old")
+{
+    CHECK(fresh(NOW - W - 1, NOW - W - 1) == "REPLAYED");
+    CHECK(fresh(0, NOW) == "REPLAYED");
+}
+
+TEST_CASE("checkFreshness: having accepted one before doesn't excuse a time outside the window")
+{
+    CHECK(fresh(NOW - W - 1, NOW - 2 * W) == "TOO_OLD");
+    CHECK(fresh(NOW + W + 1, NOW) == "TOO_NEW");
 }

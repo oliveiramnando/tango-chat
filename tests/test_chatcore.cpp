@@ -36,6 +36,9 @@ struct TempPath
     }
 };
 
+// where every test client's clock starts: some time in 2027, in ms since 1970
+const uint64_t START_TIME = 1'800'000'000'000;
+
 // Everything main() gives the core, plus the core itself.
 // The core holds references to the other members, so they're declared FIRST:
 // members are created in declaration order, and destroyed in reverse.
@@ -46,10 +49,11 @@ struct Client
     Contacts contacts;
     set<PeerId> online;
     TempPath contactsFile;
+    uint64_t now = START_TIME;   // this client's clock: a test moves it by changing this
     ChatCore core;
 
     explicit Client(const string& chatName = "me")
-        : core(id, sessions, contacts, online, chatName, contactsFile.path)
+        : core(id, sessions, contacts, online, chatName, contactsFile.path, [this] { return now; })
     {
         crypto_sign_keypair(id.pk, id.sk);
     }
@@ -824,10 +828,21 @@ TEST_CASE("chatcore HANDSHAKE: an offer delivered twice is answered once")
 
     Effects firstTime = relayFrame(alice, bob, offer.frames[0]);
     REQUIRE(firstTime.frames.size() == 1);   // bob replies
+    relayFrame(bob, alice, firstTime.frames[0]);
 
+    const Session before = bob.sessions[alice.pid()];
     Effects secondTime = relayFrame(alice, bob, offer.frames[0]);
     CHECK(secondTime.frames.empty());         // duplicate: no second reply
-    CHECK(secondTime.events.empty());
+
+    // its time is no newer than the one bob already took: a replay, so he says so
+    REQUIRE(secondTime.events.size() == 1);
+    CHECK(kindName(secondTime.events[0].kind) == "WARNING");
+    CHECK(secondTime.events[0].text.find("Ignored an offer from alice") != string::npos);
+    CHECK(secondTime.events[0].peerId == alice.pid());
+
+    // and the conversation carries on untouched
+    CHECK(memcmp(bob.sessions[alice.pid()].peerPk, before.peerPk, sizeof(before.peerPk)) == 0);
+    checkTalking(alice, bob);
 }
 
 TEST_CASE("chatcore HANDSHAKE: an altered handshake is rejected with a warning and no reply")
@@ -897,6 +912,266 @@ TEST_CASE("chatcore HANDSHAKE: after the peer goes offline, a new handshake star
     Seen again = pump(alice, alice.core.makeOfferTo(bob.pid()), bob, Effects{});
     CHECK(ofKind(again.atA, UiEventKind::CONNECTED).size() == 1);
     checkTalking(alice, bob);
+}
+
+// =====================================================================
+// HANDSHAKE: offer times (freshness)
+// =====================================================================
+
+namespace
+{
+// a genuine offer from `from` to `to`, signed with any time we like, as `from` would send it
+OutgoingFrame offerFrameAt(const Client& from, const Client& to, uint64_t sentAt)
+{
+    unsigned char key[crypto_kx_PUBLICKEYBYTES];
+    randombytes_buf(key, sizeof(key));
+
+    unsigned char sig[crypto_sign_BYTES];
+    REQUIRE(signOffer(from.id, to.id.pk, key, sentAt, sig));
+
+    unsigned char time[OFFER_TIME_BYTES];
+    putUint64(time, sentAt);
+
+    vector<unsigned char> payload{static_cast<unsigned char>(HandshakeType::OFFER)};
+    payload.insert(payload.end(), key, key + sizeof(key));
+    payload.insert(payload.end(), time, time + OFFER_TIME_BYTES);
+    payload.insert(payload.end(), sig, sig + crypto_sign_BYTES);
+
+    OutgoingFrame f{};
+    f.type = MsgType::HANDSHAKE;
+    f.body = buildBody(to.pid(), payload);
+    return f;
+}
+
+// the time inside an offer frame: [recipient ID][kind][offer key][time][sig]
+uint64_t offerTimeOf(const OutgoingFrame& f)
+{
+    REQUIRE(f.body.size() == PeerId{}.size() + OFFER_PAYLOAD_SIZE);
+    return getUint64(f.body.data() + PeerId{}.size() + 1 + crypto_kx_PUBLICKEYBYTES);
+}
+
+// one warning about `from`'s offer, containing `why`, and nothing sent back
+void checkRejected(const Effects& e, const Client& from, const string& why)
+{
+    CHECK(e.frames.empty());
+    REQUIRE(e.events.size() == 1);
+    CHECK(kindName(e.events[0].kind) == "WARNING");
+    CHECK(e.events[0].text.find("Ignored an offer from") != string::npos);
+    CHECK(e.events[0].text.find(why) != string::npos);
+    CHECK(e.events[0].text.find("clocks") != string::npos);
+    CHECK(e.events[0].peerId == from.pid());
+}
+
+const uint64_t WINDOW = OFFER_WINDOW_MS;
+}
+
+TEST_CASE("chatcore offer time: an offer carries the time on the sender's clock")
+{
+    Client alice, bob;
+    makeFriends(alice, bob);
+    alice.now = START_TIME + 12345;
+
+    Effects e = alice.core.makeOfferTo(bob.pid());
+    REQUIRE(e.frames.size() == 1);
+    CHECK(offerTimeOf(e.frames[0]) == START_TIME + 12345);
+}
+
+TEST_CASE("chatcore offer time: each offer is newer than the last, even if the clock stands still or goes back")
+{
+    Client alice, bob;
+    makeFriends(alice, bob);
+    const uint64_t t = alice.now;
+
+    // three offers in the same millisecond
+    CHECK(offerTimeOf(alice.core.makeOfferTo(bob.pid()).frames.at(0)) == t);
+    CHECK(offerTimeOf(alice.core.makeOfferTo(bob.pid()).frames.at(0)) == t + 1);
+    CHECK(offerTimeOf(alice.core.makeOfferTo(bob.pid()).frames.at(0)) == t + 2);
+
+    // the clock is corrected backwards by a minute
+    alice.now = t - 60'000;
+    CHECK(offerTimeOf(alice.core.makeOfferTo(bob.pid()).frames.at(0)) == t + 3);
+
+    // and once it moves past, offers follow it again
+    alice.now = t + 100'000;
+    CHECK(offerTimeOf(alice.core.makeOfferTo(bob.pid()).frames.at(0)) == t + 100'000);
+}
+
+TEST_CASE("chatcore offer time: a resent offer (crossed offers) gets a new time too")
+{
+    for (int i = 0; i < 25; ++i)
+    {
+        CAPTURE(i);
+        Client alice, bob;
+        makeFriends(alice, bob);
+        Effects aliceOffer = alice.core.makeOfferTo(bob.pid());
+        Effects bobOffer = bob.core.makeOfferTo(alice.pid());
+
+        Effects atBob = relayFrame(alice, bob, aliceOffer.frames[0]);
+        Effects atAlice = relayFrame(bob, alice, bobOffer.frames[0]);
+
+        // the side whose offer won is still OFFERED, and answered by sending its offer again
+        const bool bobWon = bob.sessions[alice.pid()].state == SessionState::OFFERED;
+        const Effects& resent = bobWon ? atBob : atAlice;
+        const Effects& original = bobWon ? bobOffer : aliceOffer;
+        REQUIRE(resent.frames.size() == 1);
+        CHECK(offerTimeOf(resent.frames[0]) > offerTimeOf(original.frames[0]));
+    }
+}
+
+TEST_CASE("chatcore offer time: an old offer replayed after the peer reconnects is rejected")
+{
+    Client alice, bob;
+    makeFriends(alice, bob);
+    Effects offer = alice.core.makeOfferTo(bob.pid());
+    const OutgoingFrame saved = offer.frames[0];      // the server keeps a copy
+    pump(alice, offer, bob, Effects{});
+    REQUIRE(bob.sessions[alice.pid()].state == SessionState::READY);
+
+    // alice goes offline and comes back; bob's session with her is gone
+    bob.receive(MsgType::USER_OFFLINE, bodyOf(alice.pid()));
+    REQUIRE_FALSE(bob.sessions.contains(alice.pid()));
+
+    // a minute later the server sends bob the saved offer: genuine, inside the window, but used
+    bob.now += 60'000;
+    checkRejected(relayFrame(alice, bob, saved), alice, "no newer than one already used");
+    CHECK_FALSE(bob.sessions.contains(alice.pid()));
+}
+
+TEST_CASE("chatcore offer time: an offer more than 10 minutes old is rejected; exactly 10 is fine")
+{
+    SUBCASE("10 minutes and 1 ms: rejected, and no session is made")
+    {
+        Client alice, bob;
+        makeFriends(alice, bob);
+        Effects offer = alice.core.makeOfferTo(bob.pid());
+        bob.now = alice.now + WINDOW + 1;
+        checkRejected(relayFrame(alice, bob, offer.frames[0]), alice, "more than 10 minutes ago");
+        CHECK_FALSE(bob.sessions.contains(alice.pid()));
+    }
+    SUBCASE("exactly 10 minutes: answered")
+    {
+        Client alice, bob;
+        makeFriends(alice, bob);
+        Effects offer = alice.core.makeOfferTo(bob.pid());
+        bob.now = alice.now + WINDOW;
+        Effects e = relayFrame(alice, bob, offer.frames[0]);
+        CHECK(e.frames.size() == 1);
+        CHECK(ofKind(e.events, UiEventKind::WARNING).empty());
+    }
+}
+
+TEST_CASE("chatcore offer time: an offer dated more than 10 minutes ahead is rejected")
+{
+    Client alice, bob;
+    makeFriends(alice, bob);
+    alice.now = bob.now + WINDOW + 1;     // alice's clock is wrong
+    Effects offer = alice.core.makeOfferTo(bob.pid());
+    checkRejected(relayFrame(alice, bob, offer.frames[0]), alice, "in the future");
+    CHECK_FALSE(bob.sessions.contains(alice.pid()));
+}
+
+TEST_CASE("chatcore offer time: two clocks a few minutes apart still connect, crossed offers too")
+{
+    for (int64_t skew : {-5 * 60'000, 5 * 60'000})
+    {
+        CAPTURE(skew);
+        Client alice, bob;
+        makeFriends(alice, bob);
+        alice.now = static_cast<uint64_t>(static_cast<int64_t>(bob.now) + skew);
+
+        Seen seen = pump(alice, alice.core.makeOfferTo(bob.pid()), bob, bob.core.makeOfferTo(alice.pid()));
+        CHECK(ofKind(seen.atA, UiEventKind::WARNING).empty());
+        CHECK(ofKind(seen.atB, UiEventKind::WARNING).empty());
+        checkTalking(alice, bob);
+    }
+}
+
+TEST_CASE("chatcore offer time: a rejected offer doesn't change which offers are accepted later")
+{
+    Client alice, bob;
+    makeFriends(alice, bob);
+
+    // one from far in the future is rejected...
+    checkRejected(relayFrame(alice, bob, offerFrameAt(alice, bob, bob.now + WINDOW + 1)), alice, "in the future");
+
+    // ...so it isn't remembered, and an offer made now is still accepted
+    Effects e = relayFrame(alice, bob, offerFrameAt(alice, bob, bob.now));
+    CHECK(e.frames.size() == 1);
+    CHECK(ofKind(e.events, UiEventKind::WARNING).empty());
+}
+
+TEST_CASE("chatcore offer time: only an offer newer than the last one accepted gets through")
+{
+    Client alice, bob;
+    makeFriends(alice, bob);
+    const uint64_t t = bob.now;
+
+    REQUIRE(relayFrame(alice, bob, offerFrameAt(alice, bob, t)).frames.size() == 1);
+
+    // a different offer with the same time, or an older one: rejected
+    checkRejected(relayFrame(alice, bob, offerFrameAt(alice, bob, t)), alice, "no newer than one already used");
+    checkRejected(relayFrame(alice, bob, offerFrameAt(alice, bob, t - 1)), alice, "no newer than one already used");
+
+    // one millisecond newer: accepted
+    Effects e = relayFrame(alice, bob, offerFrameAt(alice, bob, t + 1));
+    CHECK(e.frames.size() == 1);
+    CHECK(ofKind(e.events, UiEventKind::WARNING).empty());
+}
+
+TEST_CASE("chatcore offer time: each contact's offers are remembered separately")
+{
+    Client alice, bob, carol;
+    makeFriends(alice, bob);
+    bob.contacts[carol.pid()] = "carol";
+    carol.contacts[bob.pid()] = "bob";
+
+    // the same time from two different people: both fine
+    CHECK(relayFrame(alice, bob, offerFrameAt(alice, bob, bob.now)).frames.size() == 1);
+    CHECK(relayFrame(carol, bob, offerFrameAt(carol, bob, bob.now)).frames.size() == 1);
+}
+
+TEST_CASE("chatcore offer time: a stale offer leaves a working conversation alone")
+{
+    Client alice, bob;
+    makeFriends(alice, bob);
+    pump(alice, alice.core.makeOfferTo(bob.pid()), bob, Effects{});
+    const Session before = bob.sessions[alice.pid()];
+
+    // a genuine but week-old offer with a different key (older than the one bob took, so it counts as a replay)
+    checkRejected(relayFrame(alice, bob, offerFrameAt(alice, bob, bob.now - 7 * 24 * 60 * 60 * 1000ull)), alice, "no newer than one already used");
+
+    REQUIRE(bob.sessions[alice.pid()].state == SessionState::READY);
+    CHECK(memcmp(bob.sessions[alice.pid()].peerPk, before.peerPk, sizeof(before.peerPk)) == 0);
+    checkTalking(alice, bob);
+}
+
+TEST_CASE("chatcore offer time: a stranger's stale offer gets the unknown-sender notice, not a freshness warning")
+{
+    Client bob, carol;    // carol is not one of bob's contacts
+    Effects e = relayFrame(carol, bob, offerFrameAt(carol, bob, 0));
+    REQUIRE(e.events.size() == 1);
+    CHECK(kindName(e.events[0].kind) == "NOTICE");
+    CHECK(e.frames.empty());
+}
+
+TEST_CASE("chatcore offer time: a bad signature is reported as that, whatever the time")
+{
+    Client alice, bob;
+    makeFriends(alice, bob);
+    OutgoingFrame f = offerFrameAt(alice, bob, 0);
+    f.body.back() ^= 0x01;
+    Effects e = relayFrame(alice, bob, f);
+    REQUIRE(e.events.size() == 1);
+    CHECK(e.events[0].text.find("signature invalid") != string::npos);
+}
+
+TEST_CASE("chatcore offer time: systemClockMs is the real date, in milliseconds")
+{
+    const uint64_t a = systemClockMs();
+    const uint64_t b = systemClockMs();
+    CHECK(a > 1'704'067'200'000ull);     // after 1 January 2024
+    CHECK(a < 4'102'444'800'000ull);     // before 2100: not seconds or microseconds by mistake
+    CHECK(b >= a);
 }
 
 // =====================================================================

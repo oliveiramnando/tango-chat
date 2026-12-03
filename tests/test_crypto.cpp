@@ -208,24 +208,25 @@ TEST_CASE("verifyOffer accepts a valid offer and rejects any change")
 
     unsigned char offer[crypto_kx_PUBLICKEYBYTES];
     randombytes_buf(offer, sizeof(offer));
+    const uint64_t sentAt = 1'700'000'000'000;
 
     // alice offers her key to bob
     unsigned char sig[crypto_sign_BYTES];
-    REQUIRE(signOffer(alice, bob.pk, offer, sig));
+    REQUIRE(signOffer(alice, bob.pk, offer, sentAt, sig));
 
     SUBCASE("valid offer passes")
     {
-        CHECK(verifyOffer(alice.pk, bob.pk, offer, sig));
+        CHECK(verifyOffer(alice.pk, bob.pk, offer, sentAt, sig));
     }
 
     SUBCASE("different sender fails")
     {
-        CHECK_FALSE(verifyOffer(carol.pk, bob.pk, offer, sig));
+        CHECK_FALSE(verifyOffer(carol.pk, bob.pk, offer, sentAt, sig));
     }
 
     SUBCASE("different recipient fails (offer redirected to carol)")
     {
-        CHECK_FALSE(verifyOffer(alice.pk, carol.pk, offer, sig));
+        CHECK_FALSE(verifyOffer(alice.pk, carol.pk, offer, sentAt, sig));
     }
 
     SUBCASE("changed offer key fails")
@@ -233,7 +234,15 @@ TEST_CASE("verifyOffer accepts a valid offer and rejects any change")
         unsigned char other[crypto_kx_PUBLICKEYBYTES];
         memcpy(other, offer, sizeof(offer));
         other[0] ^= 0x01;
-        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, other, sig));
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, other, sentAt, sig));
+    }
+
+    SUBCASE("changed time fails: an old offer can't be passed off as new")
+    {
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, sentAt + 1, sig));
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, sentAt - 1, sig));
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, sentAt + 24ull * 60 * 60 * 1000, sig));
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, sentAt ^ (1ull << 63), sig));    // the top byte counts too
     }
 
     SUBCASE("changed signature fails")
@@ -241,14 +250,59 @@ TEST_CASE("verifyOffer accepts a valid offer and rejects any change")
         unsigned char badSig[crypto_sign_BYTES];
         memcpy(badSig, sig, sizeof(sig));
         badSig[10] ^= 0x01;
-        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, badSig));
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, sentAt, badSig));
     }
 
     SUBCASE("offer signed by the wrong identity fails")
     {
         unsigned char carolSig[crypto_sign_BYTES];
-        REQUIRE(signOffer(carol, bob.pk, offer, carolSig));
-        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, carolSig));
+        REQUIRE(signOffer(carol, bob.pk, offer, sentAt, carolSig));
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, sentAt, carolSig));
+    }
+}
+
+TEST_CASE("an offer signed under the old v1 label never verifies, with or without a time")
+{
+    Identity alice = makeIdentity();
+    Identity bob = makeIdentity();
+    unsigned char offer[crypto_kx_PUBLICKEYBYTES];
+    randombytes_buf(offer, sizeof(offer));
+
+    // exactly what an old client signed: "tcpchat-offer-v1" || sender || recipient || offer key
+    const vector<unsigned char> oldMsg = buildHandshakeMessage("tcpchat-offer-v1", alice.pk, bob.pk, offer);
+    unsigned char sig[crypto_sign_BYTES];
+    REQUIRE(crypto_sign_detached(sig, nullptr, oldMsg.data(), oldMsg.size(), alice.sk) == 0);
+
+    for (uint64_t sentAt : {uint64_t{0}, uint64_t{1'700'000'000'000}})
+    {
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, sentAt, sig));
+    }
+
+    // even with a time added, a message under the old label is never a valid offer
+    const uint64_t sentAt = 1'700'000'000'000;
+    vector<unsigned char> oldWithTime = oldMsg;
+    unsigned char t[OFFER_TIME_BYTES];
+    putUint64(t, sentAt);
+    oldWithTime.insert(oldWithTime.end(), t, t + OFFER_TIME_BYTES);
+    REQUIRE(crypto_sign_detached(sig, nullptr, oldWithTime.data(), oldWithTime.size(), alice.sk) == 0);
+    CHECK_FALSE(verifyOffer(alice.pk, bob.pk, offer, sentAt, sig));
+}
+
+// ---------- putUint64 / getUint64 ----------
+
+TEST_CASE("putUint64 writes 8 bytes, most significant first, and getUint64 reads them back")
+{
+    unsigned char out[8];
+    putUint64(out, 0x0102030405060708ull);
+    const unsigned char expected[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
+    CHECK(memcmp(out, expected, 8) == 0);
+
+    for (uint64_t value : {uint64_t{0}, uint64_t{1}, uint64_t{255}, uint64_t{256},
+                           uint64_t{1'700'000'000'000}, ~uint64_t{0}})
+    {
+        CAPTURE(value);
+        putUint64(out, value);
+        CHECK(getUint64(out) == value);
     }
 }
 
@@ -335,7 +389,7 @@ TEST_CASE("an offer signature is never accepted as a reply, and vice versa")
     SUBCASE("offer signature checked as a reply")
     {
         unsigned char offerSig[crypto_sign_BYTES];
-        REQUIRE(signOffer(alice, bob.pk, keyA, offerSig));
+        REQUIRE(signOffer(alice, bob.pk, keyA, 1'700'000'000'000, offerSig));
 
         CHECK_FALSE(verifyReply(alice.pk, bob.pk, keyA, keyB, offerSig));
         CHECK_FALSE(verifyReply(alice.pk, bob.pk, keyA, keyA, offerSig));
@@ -346,8 +400,8 @@ TEST_CASE("an offer signature is never accepted as a reply, and vice versa")
         unsigned char replySig[crypto_sign_BYTES];
         REQUIRE(signReply(alice, bob.pk, keyA, keyB, replySig));
 
-        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, keyA, replySig));
-        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, keyB, replySig));
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, keyA, 1'700'000'000'000, replySig));
+        CHECK_FALSE(verifyOffer(alice.pk, bob.pk, keyB, 1'700'000'000'000, replySig));
     }
 }
 

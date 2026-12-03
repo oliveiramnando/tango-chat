@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <vector>
 
@@ -32,6 +33,13 @@ bool fail(const string& why)
 
 constexpr size_t KEY_LEN = crypto_kx_PUBLICKEYBYTES;   // 32
 constexpr int SEND_TIMEOUT_MS = 5000;   // a send blocked this long counts as failed
+
+// the time in milliseconds since 1970, for signing offers
+uint64_t nowMs()
+{
+    const auto sinceEpoch = chrono::system_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(chrono::duration_cast<chrono::milliseconds>(sinceEpoch).count());
+}
 }
 
 const string& lastError()
@@ -298,15 +306,20 @@ bool sendOffer(const Bot& from, const PeerId& to, Session& s)
     s.isInitiator = isInitiator(from, to);
     makeKeyPair(s);
 
+    const uint64_t sentAt = nowMs();
     unsigned char sig[crypto_sign_BYTES];
-    if (!signOffer(from.id, to.data(), s.pk, sig))
+    if (!signOffer(from.id, to.data(), s.pk, sentAt, sig))
     {
         return fail("signOffer failed");
     }
 
-    // [OFFER][offer key][sig]
+    unsigned char time[OFFER_TIME_BYTES];
+    putUint64(time, sentAt);
+
+    // [OFFER][offer key][time][sig]
     vector<unsigned char> payload{static_cast<unsigned char>(HandshakeType::OFFER)};
     payload.insert(payload.end(), s.pk, s.pk + KEY_LEN);
+    payload.insert(payload.end(), time, time + OFFER_TIME_BYTES);
     payload.insert(payload.end(), sig, sig + crypto_sign_BYTES);
 
     if (!sendFrame(from.sock, MsgType::HANDSHAKE, buildBody(to, payload)))
@@ -331,9 +344,11 @@ optional<string> receiveOffer(const Bot& me, const PeerId& expectedSender)
         return nullopt;
     }
 
+    // [OFFER][offer key][time][sig]; bots only check the signature, not the time
     const unsigned char* offerPk = payload.data() + 1;
-    const unsigned char* sig = offerPk + KEY_LEN;
-    if (!verifyOffer(expectedSender.data(), me.id.pk, offerPk, sig))
+    const unsigned char* time = offerPk + KEY_LEN;
+    const unsigned char* sig = time + OFFER_TIME_BYTES;
+    if (!verifyOffer(expectedSender.data(), me.id.pk, offerPk, getUint64(time), sig))
     {
         fail("offer signature invalid");
         return nullopt;
