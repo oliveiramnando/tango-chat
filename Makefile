@@ -44,6 +44,10 @@ TEST_SRCS  = $(wildcard tests/test_*.cpp)
 # because we want to measure the server, not the tool's own overhead.
 LOADGEN_FLAGS = -std=c++20 -Wall -Wextra -O2 -pthread
 
+# The server built with ThreadSanitizer, which reports data races between its
+# threads. Only for the load test: it runs several times slower.
+TSAN_FLAGS = $(CXXFLAGS) -O1 -fsanitize=thread
+
 all: server client tango
 
 server: src/server/server.cpp $(COMMON_SRCS) $(COMMON_HDRS)
@@ -64,7 +68,15 @@ loadgen: tools/loadgen.cpp $(BOT_SRCS) $(BOT_HDRS) $(COMMON_SRCS) $(COMMON_HDRS)
 test: run_tests server
 	./run_tests
 
-clean:
-	rm -f server client tango run_tests loadgen server_test.log
+server_tsan: src/server/server.cpp $(COMMON_SRCS) $(COMMON_HDRS)
+	$(CXX) $(INCLUDES) $(TSAN_FLAGS) src/server/server.cpp $(COMMON_SRCS) -o server_tsan $(LDLIBS)
 
-.PHONY: all clean test
+# every loadgen mode against the ThreadSanitizer server; fails on any lost,
+# reordered or misdelivered message, and on any data race
+loadtest: server_tsan loadgen
+	bash tools/loadtest.sh ./server_tsan ./loadgen
+
+clean:
+	rm -f server client tango run_tests loadgen server_tsan server_test.log
+
+.PHONY: all clean test loadtest

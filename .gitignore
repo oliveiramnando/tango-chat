@@ -6,3 +6,8 @@ identity.key
 profiles/
 server_test.log
 server.log
+
+tango
+client
+server
+server_tsan
