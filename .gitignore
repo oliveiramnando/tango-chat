@@ -11,3 +11,5 @@ tango
 client
 server
 server_tsan
+run_tests
+loadgen
