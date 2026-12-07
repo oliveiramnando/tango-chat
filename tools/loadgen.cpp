@@ -16,11 +16,20 @@
 // their sender floods them, so the server's socket buffers towards them fill up. Any send to
 // them then blocks. A server must not let one such client hold up everyone else.
 //
+// SLOW (optional, --slow W). W receivers that read one frame every SLOW_READ_GAP_MS while
+// their sender floods them. Unlike a stalled one, a slow receiver never stops reading for long,
+// so it is never dropped for being stuck; the server's sends to it are just always waiting.
+//
+// PRESENCE (always). WATCHERS bots stay online and only read. During the run a visitor logs in
+// and out VISITS times, with a fresh identity each time, and each watcher notes when it hears
+// about it. For every login and logout, the report gives the time until the LAST watcher heard:
+// how long an announcement takes to reach everyone. This is what slow receivers hold up.
+//
 // Each message's plaintext is a "probe":
 //   [8-byte send time (ns)][8-byte sequence number][padding up to the message size]
 //
 // Usage: ./loadgen [--host H] [--port N] [--pairs N] [--fanin K] [--messages N]
-//                  [--size N] [--rate N] [--churn C] [--stalled S]
+//                  [--size N] [--rate N] [--churn C] [--stalled S] [--slow W]
 //        ./loadgen --help
 
 #include <sodium.h>
@@ -69,6 +78,20 @@ constexpr int CHURN_SEND_GAP_US = 20;     // pause between a churn sender's mess
 constexpr int STALL_MESSAGES = 1000;
 constexpr size_t STALL_SIZE = 8000;
 
+// Slow: each slow receiver reads one frame, then waits this long; its sender sends large
+// messages as fast as the server takes them, so the server always has more for it than it reads.
+constexpr int SLOW_READ_GAP_MS = 50;
+constexpr size_t SLOW_SIZE = 8000;
+
+// Presence: how many watchers, how many visits, and how long the visitor stays on and off.
+// The visitor starts after PRESENCE_START_MS, so slow receivers' buffers are already full.
+// An announcement no watcher has heard after PRESENCE_GIVE_UP_MS counts as never arrived.
+constexpr int WATCHERS = 4;
+constexpr int VISITS = 10;
+constexpr int VISIT_HOLD_MS = 100;
+constexpr int PRESENCE_START_MS = 500;
+constexpr int PRESENCE_GIVE_UP_MS = 3000;
+
 // ---------- probes ----------
 
 constexpr size_t PROBE_HEADER = 16;   // 8 bytes time + 8 bytes sequence number
@@ -115,6 +138,7 @@ struct Config
     double rate = 0;        // messages per second per sender; 0 = as fast as possible
     int churn = 0;          // extra pairs whose receiver keeps reconnecting
     int stalled = 0;        // extra receivers that never read
+    int slow = 0;           // extra receivers that read one frame every SLOW_READ_GAP_MS
 
     int warmupMessages() const { return static_cast<int>(messages * WARMUP_FRACTION); }
     bool paced() const { return rate > 0; }
@@ -441,12 +465,185 @@ void runStaller(Staller& st, latch& go)
     }
 }
 
+// ---------- slow receivers ----------
+
+// A sender that floods a receiver that reads, but slowly.
+// alice: written only by the slow sender thread. bob: only by the slow reader thread.
+struct SlowPair
+{
+    bot::Bot alice;
+    bot::Bot bob;
+    Session aliceSession;
+    Session bobSession;
+
+    atomic<bool> senderDone{false};  // the reader keeps reading until alice has stopped
+    bool dropped = false;            // the server closed bob's connection
+};
+
+void runSlowSender(SlowPair& p, const atomic<bool>& stop, latch& go)
+{
+    go.wait();
+    uint64_t seq = 0;
+    while (!stop)
+    {
+        drainIncoming(p.alice);
+        if (!bot::sendMessage(p.alice, p.bob.pid, p.aliceSession, makeProbe(seq++, nowNs(), SLOW_SIZE)))
+        {
+            break;   // the server stopped reading alice for too long; nothing to measure here
+        }
+    }
+    p.senderDone = true;
+}
+
+// Reads one frame, then waits. Keeps going until the sender has stopped, so a send it is
+// blocked in can always finish, and the run never waits for alice's send timeout.
+void runSlowReader(SlowPair& p, latch& go)
+{
+    go.wait();
+    while (!p.senderDone)
+    {
+        MsgType type{};
+        string body;
+        if (!bot::nextFrame(p.bob.sock, type, body, SLOW_READ_GAP_MS) &&
+            bot::lastError().starts_with("connection closed"))
+        {
+            p.dropped = true;
+            while (!p.senderDone)
+            {
+                this_thread::sleep_for(chrono::milliseconds(SLOW_READ_GAP_MS));
+            }
+            return;
+        }
+        this_thread::sleep_for(chrono::milliseconds(SLOW_READ_GAP_MS));
+    }
+}
+
+// ---------- presence ----------
+
+// A bot that only reads, and notes when it hears each visitor come online and go offline.
+// Written only by its own thread during the run.
+struct Watcher
+{
+    bot::Bot bot;
+    map<PeerId, uint64_t> online;    // visitor -> when its USER_ONLINE arrived
+    map<PeerId, uint64_t> offline;   // visitor -> when its USER_OFFLINE arrived
+    int misdelivered = 0;            // MESSAGE frames received (should be 0)
+    string error;                    // set if its connection closed
+};
+
+// One login and logout of the visitor.
+struct Visit
+{
+    uint64_t onlineNs = 0;           // when the login started
+    uint64_t offlineNs = 0;          // when the visitor disconnected
+    bool loggedIn = false;
+    string error;                    // why the login failed
+};
+
+struct Presence
+{
+    vector<unique_ptr<Watcher>> watchers;
+    vector<unique_ptr<bot::Bot>> visitors;   // a fresh identity per visit, so no announcement is ambiguous
+    set<PeerId> visitorIds;                  // the same IDs; only read during the run
+    vector<Visit> visits;                    // written only by the visitor thread
+    atomic<int> heard{0};                    // announcements heard, over all watchers
+};
+
+void runWatcher(Watcher& w, Presence& p, const atomic<bool>& stop, latch& go)
+{
+    go.wait();
+    while (!stop)
+    {
+        MsgType type{};
+        string body;
+        if (!bot::nextFrame(w.bot.sock, type, body, 50))
+        {
+            if (bot::lastError().starts_with("connection closed"))
+            {
+                w.error = bot::lastError();
+                return;
+            }
+            continue;   // nothing for 50 ms: check `stop` again
+        }
+        const uint64_t arrivedNs = nowNs();
+
+        if (type == MsgType::MESSAGE)
+        {
+            ++w.misdelivered;   // watchers are never sent messages
+            continue;
+        }
+        if ((type != MsgType::USER_ONLINE && type != MsgType::USER_OFFLINE) || body.size() != PeerId{}.size())
+        {
+            continue;
+        }
+        PeerId id{};
+        memcpy(id.data(), body.data(), id.size());
+        if (!p.visitorIds.contains(id))
+        {
+            continue;   // another bot (churn, or a previous run) coming or going
+        }
+        map<PeerId, uint64_t>& seen = (type == MsgType::USER_ONLINE) ? w.online : w.offline;
+        if (seen.emplace(id, arrivedNs).second)   // only the first time
+        {
+            ++p.heard;
+        }
+    }
+}
+
+void runVisitor(Presence& p, const Config& cfg, latch& go)
+{
+    go.wait();
+    this_thread::sleep_for(chrono::milliseconds(PRESENCE_START_MS));
+    for (size_t i = 0; i < p.visitors.size(); ++i)
+    {
+        bot::Bot& v = *p.visitors[i];
+        Visit& visit = p.visits[i];
+
+        visit.onlineNs = nowNs();
+        if (!bot::login(v, cfg.host, cfg.port))
+        {
+            visit.error = bot::lastError();
+            v.disconnect();
+            this_thread::sleep_for(chrono::milliseconds(VISIT_HOLD_MS));
+            continue;
+        }
+        visit.loggedIn = true;
+        this_thread::sleep_for(chrono::milliseconds(VISIT_HOLD_MS));
+
+        visit.offlineNs = nowNs();
+        v.disconnect();
+        this_thread::sleep_for(chrono::milliseconds(VISIT_HOLD_MS));
+    }
+}
+
+// After the last visit: waits until every watcher has heard every announcement,
+// or until PRESENCE_GIVE_UP_MS after the last one was made.
+void waitForPresence(const Presence& p)
+{
+    int expected = 0;
+    uint64_t lastNs = 0;
+    for (const Visit& v : p.visits)
+    {
+        if (v.loggedIn)
+        {
+            expected += 2 * static_cast<int>(p.watchers.size());   // its login and its logout
+            lastNs = max(lastNs, v.offlineNs);
+        }
+    }
+    const uint64_t giveUpNs = lastNs + static_cast<uint64_t>(PRESENCE_GIVE_UP_MS) * 1'000'000;
+    while (p.heard < expected && nowNs() < giveUpNs)
+    {
+        this_thread::sleep_for(chrono::milliseconds(10));
+    }
+}
+
 // ---------- setup ----------
 
 // Logs every bot in, waits for the presence announcements, and handshakes everyone.
 // Returns false (after printing why) if anything fails.
 bool setUp(vector<unique_ptr<Group>>& groups, vector<unique_ptr<Churner>>& churners,
-           vector<unique_ptr<Staller>>& stallers, const Config& cfg)
+           vector<unique_ptr<Staller>>& stallers, vector<unique_ptr<SlowPair>>& slows,
+           Presence& presence, const Config& cfg)
 {
     // 1. Log everyone in, one after another.
     vector<bot::Bot*> loginOrder;
@@ -467,6 +664,15 @@ bool setUp(vector<unique_ptr<Group>>& groups, vector<unique_ptr<Churner>>& churn
     {
         loginOrder.push_back(&st->alice);
         loginOrder.push_back(&st->bob);
+    }
+    for (auto& p : slows)
+    {
+        loginOrder.push_back(&p->alice);
+        loginOrder.push_back(&p->bob);
+    }
+    for (auto& w : presence.watchers)
+    {
+        loginOrder.push_back(&w->bot);   // online before the run; the visitor logs in during it
     }
     for (size_t k = 0; k < loginOrder.size(); ++k)
     {
@@ -544,16 +750,27 @@ bool setUp(vector<unique_ptr<Group>>& groups, vector<unique_ptr<Churner>>& churn
             return false;
         }
     }
+    for (auto& p : slows)
+    {
+        if (!bot::handshake(p->alice, p->aliceSession, p->bob, p->bobSession))
+        {
+            cerr << "slow handshake failed: " << bot::lastError() << "\n";
+            return false;
+        }
+    }
     return true;
 }
 
 // ---------- the run ----------
 
-// Starts every thread, releases them together, and waits for the measured traffic to
-// finish; churn keeps going until then and is stopped afterwards.
+// Starts every thread, releases them together, and waits for the measured traffic and the
+// visits to finish, then for the watchers to hear the last announcements. Churn and slow
+// receivers keep going until then, so presence is measured with them running, and are
+// stopped afterwards.
 // Returns the steady-clock time (ns) at which the threads were released.
 uint64_t runLoad(vector<unique_ptr<Group>>& groups, vector<unique_ptr<Churner>>& churners,
-                 vector<unique_ptr<Staller>>& stallers, const Config& cfg)
+                 vector<unique_ptr<Staller>>& stallers, vector<unique_ptr<SlowPair>>& slows,
+                 Presence& presence, const Config& cfg)
 {
     // The latch holds every thread at the start line until the main thread counts it down,
     // so nobody gets a head start while the others are still being created.
@@ -580,12 +797,31 @@ uint64_t runLoad(vector<unique_ptr<Group>>& groups, vector<unique_ptr<Churner>>&
     {
         churn.emplace_back(runStaller, ref(*st), ref(go));   // joined with the churn threads
     }
+    for (auto& p : slows)
+    {
+        churn.emplace_back(runSlowSender, ref(*p), cref(stop), ref(go));
+        churn.emplace_back(runSlowReader, ref(*p), ref(go));
+    }
+    atomic<bool> stopWatching{false};
+    vector<thread> watching;
+    for (auto& w : presence.watchers)
+    {
+        watching.emplace_back(runWatcher, ref(*w), ref(presence), cref(stopWatching), ref(go));
+    }
+    thread visitor(runVisitor, ref(presence), cref(cfg), ref(go));
 
     const uint64_t startNs = nowNs();
     go.count_down();
     for (thread& t : measured)
     {
         t.join();   // after this, no thread is writing to any Group any more
+    }
+    visitor.join();
+    waitForPresence(presence);
+    stopWatching = true;
+    for (thread& t : watching)
+    {
+        t.join();
     }
     stop = true;
     for (thread& t : churn)
@@ -640,6 +876,16 @@ struct Summary
     int churnSendFailures = 0;
     vector<string> churnReasons;
 
+    // presence: time until the last watcher heard each login or logout, ms (sorted)
+    vector<double> presenceMs;
+    int announcements = 0;           // logins + logouts that should have been announced
+    int neverHeard = 0;              // announcements some watcher hadn't heard after the give-up time
+    int visitFailures = 0;           // visitor logins that failed
+    vector<string> presenceReasons;
+
+    // slow receivers
+    int slowDropped = 0;             // slow receivers the server disconnected
+
     int churnFailures() const
     {
         return churnLoginFailures + churnReceiveFailures + churnMisdelivered + churnSendFailures;
@@ -652,8 +898,9 @@ struct Summary
 };
 
 Summary summarize(const vector<unique_ptr<Group>>& groups,
-                  const vector<unique_ptr<Churner>>& churners, const Config& cfg,
-                  uint64_t startNs)
+                  const vector<unique_ptr<Churner>>& churners,
+                  const vector<unique_ptr<SlowPair>>& slows, const Presence& presence,
+                  const Config& cfg, uint64_t startNs)
 {
     Summary s;
     const uint64_t warmup = static_cast<uint64_t>(cfg.warmupMessages());
@@ -751,6 +998,62 @@ Summary summarize(const vector<unique_ptr<Group>>& groups,
         }
     }
 
+    // Presence: for each login and logout, how long until the LAST watcher heard about it.
+    for (size_t i = 0; i < presence.visits.size(); ++i)
+    {
+        const Visit& v = presence.visits[i];
+        if (!v.loggedIn)
+        {
+            ++s.visitFailures;
+            if (s.presenceReasons.size() < 3)
+            {
+                s.presenceReasons.push_back("visitor login: " + v.error);
+            }
+            continue;
+        }
+        const PeerId& id = presence.visitors[i]->pid;
+        for (bool online : {true, false})
+        {
+            const uint64_t madeNs = online ? v.onlineNs : v.offlineNs;
+            uint64_t slowestNs = 0;
+            bool heardByAll = true;
+            for (const auto& w : presence.watchers)
+            {
+                const map<PeerId, uint64_t>& seen = online ? w->online : w->offline;
+                auto it = seen.find(id);
+                if (it == seen.end())
+                {
+                    heardByAll = false;
+                    break;
+                }
+                slowestNs = max(slowestNs, it->second - madeNs);
+            }
+            ++s.announcements;
+            if (heardByAll)
+            {
+                s.presenceMs.push_back(slowestNs / 1e6);
+            }
+            else
+            {
+                ++s.neverHeard;
+            }
+        }
+    }
+    for (const auto& w : presence.watchers)
+    {
+        s.misdelivered += w->misdelivered;
+        if (!w->error.empty() && s.presenceReasons.size() < 3)
+        {
+            s.presenceReasons.push_back("watcher: " + w->error);
+        }
+    }
+    sort(s.presenceMs.begin(), s.presenceMs.end());
+
+    for (const auto& p : slows)
+    {
+        s.slowDropped += p->dropped ? 1 : 0;
+    }
+
     s.missing = s.sent - s.delivered - s.receiveErrors;   // sent, but never arrived at all
     s.totalSeconds = (lastArrival - startNs) / 1e9;
     s.measured = s.latencies.size();
@@ -817,6 +1120,12 @@ void printReport(const Summary& s, const Config& cfg)
         printf("stalled     %d receivers that never read, each flooded with %d x %zu bytes\n",
                cfg.stalled, STALL_MESSAGES, STALL_SIZE);
     }
+    if (cfg.slow > 0)
+    {
+        printf("slow        %d receivers reading 1 frame every %d ms, each flooded with %zu-byte"
+               " messages   %d dropped by the server\n",
+               cfg.slow, SLOW_READ_GAP_MS, SLOW_SIZE, s.slowDropped);
+    }
 
     // Correctness first: performance numbers mean nothing if messages went astray.
     printf("delivery    %d / %d delivered   errors: %d send, %d receive   "
@@ -859,6 +1168,23 @@ void printReport(const Summary& s, const Config& cfg)
                us(s.latencies.back()));
     }
 
+    // Presence isn't part of the verdict: like message latency, it's how long, not whether.
+    if (s.presenceMs.empty())
+    {
+        printf("presence    no announcement reached every watcher (%d made)\n", s.announcements);
+    }
+    else
+    {
+        printf("presence ms %d logins and logouts, time until all %d watchers heard:"
+               "   p50 %.1f   p99 %.1f   max %.1f   never heard %d\n",
+               s.announcements, WATCHERS, percentile(s.presenceMs, 50),
+               percentile(s.presenceMs, 99), s.presenceMs.back(), s.neverHeard);
+    }
+    for (const string& why : s.presenceReasons)
+    {
+        printf("              e.g. %s\n", why.c_str());
+    }
+
     // Fairness: compare the slowest sender with the median one; a big gap means some
     // senders were starved (or favoured).
     if (!s.senderFinish.empty())
@@ -878,12 +1204,16 @@ void printReport(const Summary& s, const Config& cfg)
     // One line with everything, for scripts: ./loadgen ... | grep '^summary'
     printf("summary pairs=%d fanin=%d messages=%d size=%zu rate=%.0f churn=%d stalled=%d ok=%d "
            "delivered=%d missing=%d lost=%d ooo=%d misdelivered=%d errors=%d churn_failures=%d "
-           "late=%d throughput=%.0f p50_us=%.1f p99_us=%.1f max_us=%.1f\n",
+           "late=%d throughput=%.0f p50_us=%.1f p99_us=%.1f max_us=%.1f "
+           "slow=%d presence_p50_ms=%.1f presence_p99_ms=%.1f presence_max_ms=%.1f "
+           "presence_never=%d\n",
            cfg.groups, cfg.fanin, cfg.messages, cfg.size, cfg.rate, cfg.churn, cfg.stalled,
            s.clean() ? 1 : 0, s.delivered, s.missing, s.lost, s.outOfOrder, s.misdelivered,
            s.sendErrors + s.receiveErrors, s.churnFailures(), s.late, s.throughput,
            us(percentile(s.latencies, 50)), us(percentile(s.latencies, 99)),
-           s.latencies.empty() ? 0.0 : us(s.latencies.back()));
+           s.latencies.empty() ? 0.0 : us(s.latencies.back()), cfg.slow,
+           percentile(s.presenceMs, 50), percentile(s.presenceMs, 99),
+           s.presenceMs.empty() ? 0.0 : s.presenceMs.back(), s.neverHeard);
 }
 
 // ---------- options ----------
@@ -901,9 +1231,10 @@ void printUsage(const char* program)
            "  --rate N        msg/s per sender, 0 = as fast as possible (default 0)\n"
            "  --churn C       extra pairs whose receiver keeps reconnecting (default 0)\n"
            "  --stalled S     extra receivers that never read           (default 0)\n"
+           "  --slow W        extra receivers that read 1 frame per %d ms (default 0)\n"
            "  --help          show this\n",
            program, d.host.c_str(), d.port, d.groups, d.fanin, d.messages, PROBE_HEADER,
-           d.size);
+           d.size, SLOW_READ_GAP_MS);
 }
 
 // Fills `cfg` from --name value pairs. Returns false (after printing why) on a bad option.
@@ -937,6 +1268,7 @@ bool parseOptions(int argc, char* argv[], Config& cfg)
             else if (name == "--rate")     { cfg.rate = stod(value, &used); }
             else if (name == "--churn")    { cfg.churn = stoi(value, &used); }
             else if (name == "--stalled")  { cfg.stalled = stoi(value, &used); }
+            else if (name == "--slow")     { cfg.slow = stoi(value, &used); }
             else
             {
                 cerr << "unknown option " << name << " (see --help)\n";
@@ -955,10 +1287,10 @@ bool parseOptions(int argc, char* argv[], Config& cfg)
     }
 
     if (cfg.groups < 1 || cfg.fanin < 1 || cfg.messages < 1 || cfg.size < PROBE_HEADER ||
-        cfg.rate < 0 || cfg.churn < 0 || cfg.stalled < 0)
+        cfg.rate < 0 || cfg.churn < 0 || cfg.stalled < 0 || cfg.slow < 0)
     {
         cerr << "need pairs >= 1, fanin >= 1, messages >= 1, size >= " << PROBE_HEADER
-             << ", rate >= 0, churn >= 0, stalled >= 0\n";
+             << ", rate >= 0, churn >= 0, stalled >= 0, slow >= 0\n";
         return false;
     }
     return true;
@@ -1005,13 +1337,29 @@ int main(int argc, char* argv[])
     {
         stallers.push_back(make_unique<Staller>());
     }
+    vector<unique_ptr<SlowPair>> slows;
+    for (int i = 0; i < cfg.slow; ++i)
+    {
+        slows.push_back(make_unique<SlowPair>());
+    }
+    Presence presence;   // holds an atomic, so it stays where it is and is passed by reference
+    for (int i = 0; i < WATCHERS; ++i)
+    {
+        presence.watchers.push_back(make_unique<Watcher>());
+    }
+    for (int i = 0; i < VISITS; ++i)
+    {
+        presence.visitors.push_back(make_unique<bot::Bot>());
+        presence.visitorIds.insert(presence.visitors.back()->pid);
+    }
+    presence.visits.resize(VISITS);
 
-    if (!setUp(groups, churners, stallers, cfg))
+    if (!setUp(groups, churners, stallers, slows, presence, cfg))
     {
         return 1;
     }
-    const uint64_t startNs = runLoad(groups, churners, stallers, cfg);
-    const Summary summary = summarize(groups, churners, cfg, startNs);
+    const uint64_t startNs = runLoad(groups, churners, stallers, slows, presence, cfg);
+    const Summary summary = summarize(groups, churners, slows, presence, cfg, startNs);
     printReport(summary, cfg);
 
     return summary.clean() ? 0 : 1;

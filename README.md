@@ -230,12 +230,14 @@ make server loadgen
 | `--rate N` | Messages per second per sender; `0` sends as fast as possible | `0` |
 | `--churn C` | Extra pairs whose receiver keeps disconnecting and logging back in | `0` |
 | `--stalled S` | Extra receivers that never read, while their senders flood them | `0` |
+| `--slow W` | Extra receivers that read one frame every 50 ms, while their senders flood them | `0` |
 
 The report gives, in order:
 
 - **What was run:** date, machine, CPU count, load and rate.
 - **Delivery:** delivered, missing, lost, out-of-order and misdelivered messages, churn and stalled-client results, and a single **`OK` / `FAILED` verdict**. If it says `FAILED`, ignore the performance numbers.
 - **Performance**, after a 10% warm-up: throughput and latency percentiles (p50 to max). Without `--rate`, senders never wait, so latency mostly measures queueing; use `--rate` for meaningful latency. Paced runs also report whether the senders kept to the schedule.
+- **Presence**, measured in every run: four watcher bots stay online while a visitor logs in and out ten times with a fresh identity each time. For each login and logout, the report gives the time until the *last* watcher heard about it (median, p99, worst), and how many announcements some watcher still hadn't heard 3 seconds later. Like latency, this isn't part of the verdict.
 - **Fairness:** the slowest, median and fastest sender.
 - A one-line **`summary`** for collecting many runs with `grep '^summary'`.
 
