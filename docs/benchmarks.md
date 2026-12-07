@@ -17,6 +17,7 @@ Unless a section says otherwise, numbers come from **WSL**. Server and load gene
 
 - Server: `make server` (`-g`, no optimisation, no sanitizers).
 - Load generator: `make loadgen` (`-O2`, no sanitizers), so the tool's own overhead stays small.
+- The CI load test (`make loadtest`) uses a ThreadSanitizer build of the server instead, which runs several times slower; its timings are not comparable with the numbers here (see [Continuous load test](#continuous-load-test)).
 
 ### How the load generator measures
 
@@ -25,6 +26,7 @@ Unless a section says otherwise, numbers come from **WSL**. Server and load gene
 - **Warm-up:** the first 10% of each sender's messages are checked for correctness but left out of throughput and latency.
 - **Unpaced runs** (no `--rate`): senders never wait, so queues fill up. Their **throughput** shows the maximum the system can push through; their **latency** mostly shows how long messages sat in queues, and grows with the length of the run. Don't read it as a speed number.
 - **Paced runs** (`--rate N`): each sender sends N msg/s on a fixed schedule, and latency is measured from the scheduled time, so stalls are counted (avoiding *coordinated omission*). The report says whether the senders kept to the schedule.
+- **Presence** (every run): 4 watcher bots stay online and only read, while a visitor logs in and out 10 times during the run, with a fresh identity each time. For each login and logout, the report gives the time until the **last** watcher heard about it (p50, p99, worst), and how many announcements some watcher still hadn't heard 3 s later ("never heard"). Background load (churn, stalled and slow clients) keeps running until the watchers are done, so presence is always measured under that load. Like latency, presence is not part of the verdict.
 - **Percentiles** use the nearest-rank method. Where a section has five runs, the table shows the **median** run value.
 
 Every report ends with a one-line `summary`, so many runs can be collected with:
@@ -54,6 +56,7 @@ Before trusting a result, check that the server actually started (no `Exit 1` fr
 | 2 | Relay to a socket number reused by a new connection | `--churn` | Wrong-recipient frames | None in ~43,000 reconnects |
 | 3 | Sends made while holding `clientsMutex` | `--stalled`, `--churn` | Server froze after 65 ms (VM) | 3/3 OK |
 | 4 | No login timeout, no connection cap | Code review | Idle connection kept forever | Closed after 10.2 s; cap enforced |
+| 8 | One slow or stalled client delays every login and logout announcement | Presence measurement, `--slow`, `--stalled` | 1 slow client: p50 **1,983 ms**; 3: **none of 20 within 3 s** (no bad clients: 0.8 ms) | Pending: `poll()`-based server |
 
 ## Baseline: one pair, lockstep
 
@@ -229,6 +232,8 @@ Before the fix, the churn tests on WSL also showed churn senders blocked for mor
 
 After the fix (VM): fan-in still 3/3 OK, churn 40 3/3 OK, unpaced throughput 300,000–311,000 msg/s (unchanged), 5 stalled clients plus churn plus 10 pairs all OK, and the server's open file count back to 4 after every run.
 
+This fix stopped one stuck client from freezing the **whole server**. It did not stop it from delaying the **other recipients of a broadcast**: that is #8.
+
 ## #4: login timeout and connection cap
 
 Checked on the VM:
@@ -236,9 +241,53 @@ Checked on the VM:
 - A connection that never sends `AUTH` gets `Error receiving Auth.` and is closed after **10.2 s**. Before, it was kept forever.
 - With the cap lowered to 50 for the test, the 51st connection got `server rejected login: Server full.`, and the next run worked normally.
 
+## #8: slow and stalled clients delay presence (before the `poll()` server)
+
+The message tests above only check that messages arrive intact and in order. They never measured how long a **login or logout announcement** takes to reach everyone else. `loadgen` now measures that in every run (see [How the load generator measures](#how-the-load-generator-measures)), and has a new kind of bad client:
+
+- `--slow W` adds receivers that **read one frame every 50 ms** while their senders flood them with 8,000-byte messages. Unlike a stalled client, a slow one keeps reading, so no single send to it ever waits the full 2 s, and the server never drops it.
+
+Thread-per-client server (after #3), one run each, back to back:
+
+```bash
+./loadgen --pairs 10 --messages 2000
+./loadgen --pairs 4 --messages 2000 --slow 1
+./loadgen --pairs 4 --messages 2000 --slow 3
+./loadgen --pairs 2 --messages 500 --stalled 1
+./loadgen --pairs 4 --messages 2000 --stalled 3
+```
+
+| Run | p50 | Worst | Never heard (of 20) |
+| --- | --- | --- | --- |
+| No bad clients | 0.8 ms | 3.2 ms | 0 |
+| `--slow 1` | **1,983 ms** | 3,091 ms | 0 |
+| `--slow 3` | — | — | **20** |
+| `--stalled 1` | **2,566 ms** | 3,575 ms | 0 |
+| `--stalled 3` | — | — | **20** |
+
+Every message was still delivered in every run (`verdict OK`): announcements are late, not lost, which is why only the new measurement shows it. With one bad client, every login and logout takes about **2,500×** longer to reach everyone; with three, none arrive within 3 seconds.
+
+**Why:**
+
+- **A slow reader** keeps its socket buffer permanently full. The server thread relaying its sender's flood spends almost all its time inside `send()` to it, **holding that connection's send mutex**. A broadcast needs the same mutex to give it `USER_ONLINE`, and `std::mutex` is not fair: the flooding thread often takes the lock straight back. Broadcasts go to clients one at a time, so everyone after the slow client in the list waits too. The slow client is never dropped, so this never ends.
+- **A stalled client** blocks every broadcast to it until its own 2-second send timeout fires and it is dropped. With several stalled clients, those waits add up behind each other's locks.
+
+The "Open items" list previously said a stalled client delays a broadcast "by up to 2 s, once". That underestimated it: it holds up every broadcast made while it is stuck, and slow readers do it indefinitely.
+
+**Fix (planned):** a single-threaded `poll()`-based server. Each client gets an output buffer instead of a blocking send, so nothing ever waits for a slow reader; a client whose buffer grows past a cap is dropped. Target: presence in milliseconds with `--slow 3` and `--stalled 3`.
+
+## Continuous load test
+
+`make loadtest` (`tools/loadtest.sh`) runs `loadgen` once in each mode (steady, fan-in, churn, stalled, paced) against a server built with **ThreadSanitizer**, which reports any two threads touching the same memory without a lock between them and stops the server at the first data race. The run fails if any `loadgen` run reports a lost, reordered or misdelivered message, or if the server dies. CI runs it on every push (Ubuntu), in about 15 seconds.
+
+It was checked against a copy of the server with one lock removed (around the recipient lookup in the relay): steady and fan-in passed, then churn triggered the race, ThreadSanitizer printed it, and the run failed.
+
+ThreadSanitizer makes the server several times slower, so the timings in these runs are not comparable with the rest of this file. Use them for pass/fail, not for performance.
+
 ## Open items
 
 - Clean before-and-after of #5 on a quiet machine.
 - WSL "after" numbers for #1.
 - Capacity curve on the fixed server, on WSL and on macOS.
-- A stalled client still delays the other recipients of the same broadcast by up to 2 s, once, before it is dropped. Removing that needs per-connection outgoing queues or a `poll()`-based server.
+- **#8:** the `poll()`-based server, then its numbers in the #8 table, and a slow-client run in `make loadtest` with a limit on presence delay, so CI guards the fix.
+- Once the server is single-threaded, ThreadSanitizer has nothing left to check: switch `make loadtest` to an AddressSanitizer + UndefinedBehaviorSanitizer server build.
